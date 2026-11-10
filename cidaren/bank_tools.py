@@ -37,10 +37,17 @@ def parser():
     migrate = commands.add_parser('migrate', help='停止网页和任务后迁移旧 bank.json')
     migrate.add_argument('--source', type=Path, default=LEGACY_FILE)
     commands.add_parser('status', help='统计正式库、缓存和历史数据')
+    commands.add_parser('optimize', help='校验词库并为旧数据库补齐查询索引')
+    commands.add_parser('rule-report', help='按规则版本查看语境题建议及服务器核对统计')
     commands.add_parser('backup', help='将当前源码和完整词库备份到 Git backups 分支')
     preview = commands.add_parser('preview', help='预览新增、重复、冲突、待验证及不可转换记录')
     preview.add_argument('--ids', type=_ids)
-    preview.add_argument('--limit', type=int, default=30, help='每类最多显示数量，0 为全部')
+    preview.add_argument('--limit', type=int, default=30, help='本页最多显示数量，0 为全部')
+    preview.add_argument('--offset', type=int, default=0, help='跳过前面的缓存记录')
+    auto = commands.add_parser('auto-promote', help='筛选有验证证据且无冲突的缓存，补入前创建本地快照')
+    mode = auto.add_mutually_exclusive_group(required=True)
+    mode.add_argument('--dry-run', action='store_true', help='仅显示分类和数量')
+    mode.add_argument('--apply', action='store_true', help='创建校验快照后，在事务中补入')
     promote = commands.add_parser('promote', help='将已验证缓存手动入库；事务内移除对应缓存')
     selection = promote.add_mutually_exclusive_group(required=True)
     selection.add_argument('--ids', type=_ids)
@@ -56,6 +63,10 @@ def parser():
 
 
 def _dispatch(args, bank):
+    if args.command == 'rule-report':
+        from .rule_observer import rule_report
+        _show(rule_report())
+        return 0
     if args.command == 'migrate':
         _show(bank.migrate(args.source))
         return 0
@@ -65,15 +76,28 @@ def _dispatch(args, bank):
             return 0
         _show(bank.restore(args.backup))
         return 0
+    if args.command == 'auto-promote':
+        _show(bank.auto_promote(apply=args.apply))
+        return 0
+    if args.command == 'optimize':
+        _show(bank.optimize())
+        return 0
     bank.validate()
     if args.command == 'status':
         _show(bank.status())
     elif args.command == 'preview':
-        rows, issues = bank.preview(args.ids), bank.legacy_issues()
         limit = args.limit
-        if limit < 0:
-            raise BankError('--limit 不能小于0')
-        _show({'cache_total':len(rows), 'cache':rows[:limit] if limit else rows,
+        if limit < 0 or args.offset < 0:
+            raise BankError('--limit 和 --offset 不能小于0')
+        rows = bank.preview(args.ids, limit=limit or None, offset=args.offset)
+        issues = bank.legacy_issues()
+        with bank.connection() as con:
+            query, values = "SELECT COUNT(*) FROM records WHERE stage='cache'", []
+            if args.ids:
+                query += ' AND id IN (' + ','.join('?' for _ in args.ids) + ')'
+                values = sorted(args.ids)
+            total = con.execute(query, values).fetchone()[0]
+        _show({'cache_total':total, 'cache':rows, 'offset':args.offset,
                'legacy_issues_total':len(issues), 'legacy_issues':issues[:limit] if limit else issues,
                'note':'待验证和已否定记录不能入库；冲突答案将分别保留；--limit 0 显示全部'})
     elif args.command == 'promote':
@@ -91,11 +115,16 @@ def _dispatch(args, bank):
 
 
 def _menu(p, bank):
-    print('词库管理：1 迁移 / 2 状态 / 3 预览 / 4 全部已验证入库 / 5 选择入库 / 6 清理缓存 / 7 Git备份 / 8 恢复 / 9 指定路径导出 / 0 退出')
+    print('词库管理：1 迁移 / 2 状态 / 3 预览 / 4 全部已验证入库 / 5 选择入库 / 6 清理缓存 / 7 Git备份 / 8 恢复 / 9 指定路径导出 / 10 安全补入 / 0 退出')
     try:
         choice = input('请选择: ').strip()
         mapping = {'1':['migrate'], '2':['status'], '3':['preview'], '6':['clear-cache'], '7':['backup']}
-        if choice == '4':
+        if choice == '10':
+            _dispatch(p.parse_args(['auto-promote', '--dry-run']), bank)
+            if not _confirm('将为原词库创建本地快照，并补入有验证记录且无冲突的缓存。'):
+                return 0
+            command = ['auto-promote', '--apply']
+        elif choice == '4':
             _dispatch(p.parse_args(['preview']), bank)
             if not _confirm('将全部已验证记录入库，冲突保留，待验证记录跳过。'):
                 return 0

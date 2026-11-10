@@ -91,6 +91,9 @@ def _valid(topic, answer):
 def _candidate(topic, answer):
     if topic["topic_mode"] == 31 and answer is not None and not isinstance(answer, list):
         answer = [answer]
+    if topic["topic_mode"] == 31 and isinstance(answer, list):
+        if len({str(tag) for tag in answer}) != topic["answer_num"]:
+            return None
     return answer if _valid(topic, answer) else None
 
 

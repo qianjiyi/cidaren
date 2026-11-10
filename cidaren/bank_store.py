@@ -6,7 +6,7 @@ separate from option positions, and rejected applications survive cache cleanup.
 from __future__ import annotations
 
 from collections import Counter
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
@@ -204,8 +204,8 @@ def encode_answer(topic, answer):
             if len(matches) != 1 or not matches[0].get("content"):
                 raise BankError("答案无法唯一映射到 answer_tag")
             texts.append(matches[0]["content"])
-        if not texts or len(set(norm(x) for x in texts)) != len(texts):
-            raise BankError("答案文字为空或有歧义")
+        if not texts or len({str(tag) for tag in raw}) != len(raw):
+            raise BankError("答案文字为空或标签重复")
         if isinstance(answer, list):
             return {"kind": "choices", "items": sorted(texts, key=norm)}
         return {"kind": "choice", "text": texts[0]}
@@ -287,6 +287,49 @@ def _validate_saved(saved):
             raise ValueError('答案序列缺失或格式错误')
     else:
         raise ValueError('答案种类不合法')
+
+
+def _ambiguous_answer(topic, saved):
+    """Recognize the old text-only encoding bug without accepting other damage."""
+    if saved.get('kind') == 'words':
+        return any(len({option['content'] for option in topic['options']
+                        if norm(option['content']) == norm(item)}) > 1 for item in saved['items'])
+    if saved.get('kind') not in {'choice', 'choices'}:
+        return False
+    texts = [saved['text']] if saved['kind'] == 'choice' else saved['items']
+    counts = Counter(norm(option.get('content')) for option in topic['options'])
+    return all(counts[norm(text)] for text in texts) and any(counts[norm(text)] > 1 for text in texts)
+
+
+def _checked_record(row):
+    topic, saved = json.loads(row['topic_json']), json.loads(row['answer_json'])
+    json.loads(row['raw_answer_json'])
+    if (not isinstance(topic, dict) or not isinstance(topic.get('stem'), dict)
+            or not isinstance(topic.get('options'), list)
+            or not isinstance(topic['stem'].get('content'), str)
+            or any(not isinstance(o, dict) or not isinstance(o.get('content'), str) for o in topic['options'])):
+        raise ValueError('题目格式不合法')
+    if row['exact_key'] != exact_key(topic):
+        raise ValueError('精确题目索引不一致')
+    _validate_saved(saved)
+    if 'test_protocol_version' in topic:
+        if type(topic['test_protocol_version']) is not int or topic['test_protocol_version'] != 1:
+            raise ValueError('测试题目协议版本不兼容')
+        try:
+            from .test_protocol import normalize_topic
+        except ImportError:
+            from test_protocol import normalize_topic
+        try:
+            checked = normalize_topic({**topic, 'topic_code': 'stored-record'})
+        except Exception as exc:
+            raise ValueError('测试题目协议字段损坏') from exc
+        if snapshot(checked) != snapshot(topic):
+            raise ValueError('测试题目适配字段不一致')
+        pending_subset = (row['verification'] == 'pending' and saved['kind'] == 'choices'
+                          and map_answer({**topic, 'answer_num': None}, saved) is not None)
+        if map_answer(topic, saved) is None and not pending_subset and not _ambiguous_answer(topic, saved):
+            raise ValueError('测试答案不能映射到保存题目')
+    return topic, saved
 
 
 def legacy_keys(topic):
@@ -378,6 +421,123 @@ class Match:
     answer: object = None
     source: str = ""
     reason: str = "词库没有兼容记录"
+
+
+class _RecordReview:
+    """Evidence and conflict decisions cached only for one database snapshot."""
+
+    def __init__(self, bank, con):
+        self.bank, self.con = bank, con
+        self.checked, self.initial, self.bases, self.raw = {}, {}, {}, {}
+        self.candidates, self.groups, self.rejections = {}, {}, {}
+
+    def topic(self, row):
+        if row['id'] not in self.checked:
+            self.checked[row['id']] = _checked_record(row)
+        return self.checked[row['id']]
+
+    def _initial(self, row):
+        rid = row['id']
+        if rid in self.initial:
+            return self.initial[rid]
+        topic, saved = self.topic(row)
+        if _ambiguous_answer(topic, saved) or map_answer(topic, saved) is None:
+            result = 'ambiguous' if row['verification'] != 'pending' else 'pending'
+        elif row['verification'] not in {'confirmed', 'official'}:
+            result = 'pending'
+        else:
+            scope = scope_key(topic)
+            if scope not in self.rejections:
+                self.rejections[scope] = {r[0] for r in self.con.execute(
+                    'SELECT answer_json FROM rejections WHERE scope_key=?', (scope,))}
+            if not self._has_evidence(row, topic, saved):
+                result = 'missing_evidence'
+            elif row['answer_json'] in self.rejections[scope]:
+                result = 'rejected'
+            else:
+                result = 'eligible'
+        self.initial[rid] = result
+        return result
+
+    def _has_evidence(self, row, topic, saved):
+        multiple = saved['kind'] == 'choices'
+        count = topic.get('answer_num')
+        if multiple and (type(count) is not int or len(saved['items']) != count):
+            return False
+        observations = self.con.execute('''SELECT detail_json FROM observations
+            WHERE record_id=? AND outcome=? AND exact_key=?''',
+            (row['id'], row['verification'], row['exact_key']))
+        try:
+            for observation in observations:
+                detail = json.loads(observation[0])
+                if isinstance(detail, dict) and (not multiple or detail.get('fully_verified') is True):
+                    return True
+            return False
+        finally:
+            observations.close()
+
+    def group(self, row):
+        key = row['exact_key']
+        if key not in self.groups:
+            self.groups[key] = self.con.execute(
+                "SELECT * FROM records WHERE exact_key=? AND verification='official'", (key,)).fetchall()
+        return self.groups[key]
+
+    def base(self, row):
+        rid = row['id']
+        if rid in self.bases:
+            return self.bases[rid]
+        result = self._initial(row)
+        topic, _ = self.topic(row)
+        if result == 'eligible' and self.bank._definition(row, topic):
+            expected = {dump(normalized({'kind': 'choice', 'text': o['content']})) for o in topic['options']}
+            group = self.group(row)
+            proven = {r['answer_json'] for r in group if self._initial(r) == 'eligible'}
+            if not expected <= proven or any(self._initial(r) != 'eligible' for r in group):
+                result = 'incomplete_group'
+        self.bases[rid] = result
+        return result
+
+    def related(self, row):
+        key = row['exact_key'], row['semantic_key']
+        if key not in self.candidates:
+            self.candidates[key] = self.con.execute('''SELECT * FROM records
+                WHERE verification IN ('confirmed','official') AND
+                (exact_key=? OR (semantic_key IS NOT NULL AND semantic_key=?))''', key).fetchall()
+        return self.candidates[key]
+
+    def _verdict(self, row):
+        rid = row['id']
+        if rid in self.raw:
+            return self.raw[rid]
+        result = self.base(row)
+        if result == 'eligible':
+            topic, _ = self.topic(row)
+            definition = self.bank._definition(row, topic)
+            related = self.related(row)
+            for other in related:
+                if other['answer_json'] == row['answer_json'] or self.base(other) != 'eligible':
+                    continue
+                other_topic, other_saved = self.topic(other)
+                if definition and self.bank._definition(other, other_topic):
+                    continue  # Official readings deliberately retain multiple meanings.
+                if map_answer(topic, other_saved) is not None:
+                    result = 'conflict'
+                    break
+            if result == 'eligible' and any(other['stage'] == 'formal'
+                    and other['exact_key'] == row['exact_key']
+                    and other['answer_json'] == row['answer_json'] for other in related):
+                result = 'duplicate'
+        self.raw[rid] = result
+        return result
+
+    def verdict(self, row):
+        result = self._verdict(row)
+        topic, _ = self.topic(row)
+        if result in {'eligible', 'duplicate'} and self.bank._definition(row, topic):
+            if any(self._verdict(member) not in {'eligible', 'duplicate'} for member in self.group(row)):
+                return 'incomplete_group'
+        return result
 
 
 class BankStore:
@@ -475,6 +635,8 @@ class BankStore:
                     source TEXT NOT NULL, created_at TEXT NOT NULL, verified_at TEXT,
                     UNIQUE(exact_key,answer_json,stage));
                 CREATE INDEX IF NOT EXISTS record_exact ON records(exact_key,stage);
+                CREATE INDEX IF NOT EXISTS record_semantic ON records(semantic_key,verification);
+                CREATE INDEX IF NOT EXISTS record_stage ON records(stage);
                 CREATE TABLE IF NOT EXISTS knowledge (
                     id INTEGER PRIMARY KEY, semantic_key TEXT NOT NULL, answer_json TEXT NOT NULL,
                     origin_id INTEGER NOT NULL REFERENCES records(id) ON DELETE CASCADE,
@@ -486,9 +648,22 @@ class BankStore:
                 CREATE TABLE IF NOT EXISTS observations (
                     id INTEGER PRIMARY KEY, record_id INTEGER REFERENCES records(id) ON DELETE SET NULL,
                     exact_key TEXT NOT NULL, outcome TEXT NOT NULL, detail_json TEXT NOT NULL, created_at TEXT NOT NULL);
+                CREATE INDEX IF NOT EXISTS observation_record ON observations(record_id,outcome);
                 PRAGMA user_version=1;
                 COMMIT;
             """)
+
+    def ensure_indexes(self):
+        with self.connection() as con:
+            con.execute('CREATE INDEX IF NOT EXISTS record_semantic ON records(semantic_key,verification)')
+            con.execute('CREATE INDEX IF NOT EXISTS observation_record ON observations(record_id,outcome)')
+            con.execute('CREATE INDEX IF NOT EXISTS record_stage ON records(stage)')
+
+    def optimize(self):
+        with self.operation():
+            self.validate()
+            self.ensure_indexes()
+            return {'optimized': True, **self.counts()}
 
     def _insert(self, con, topic, saved, raw, stage, verification, source):
         key, skey, stamp = exact_key(topic), semantic_key(topic), now()
@@ -521,12 +696,14 @@ class BankStore:
         if self.path.exists():
             with self.connection() as con:
                 if con.execute("SELECT value FROM metadata WHERE key='migration' ").fetchone():
+                    self.ensure_indexes()
                     return {"already_migrated": True, **self.status()}
         with self.operation(), self.maintenance(check_old_server=True):
             # Recheck under the maintenance lock, including after a failed import.
             if self.path.exists():
                 with self.connection() as con:
                     if con.execute("SELECT 1 FROM metadata WHERE key='migration'").fetchone():
+                        self.ensure_indexes()
                         return {'already_migrated': True, **self.status()}
             try:
                 raw = Path(source).read_bytes()
@@ -585,33 +762,7 @@ class BankStore:
                 if not re.fullmatch(r'[0-9a-f]{64}',metadata['sha256']):
                     raise ValueError('原题库哈希不合法')
                 for row in con.execute('SELECT topic_json,answer_json,raw_answer_json,exact_key,verification FROM records'):
-                    topic, answer = json.loads(row[0]), json.loads(row[1])
-                    json.loads(row[2])
-                    if not isinstance(topic, dict) or not isinstance(topic.get('stem'), dict) or not isinstance(topic.get('options'), list):
-                        raise ValueError('题目格式不合法')
-                    if not isinstance(topic['stem'].get('content'),str) or any(not isinstance(o,dict) or not isinstance(o.get('content'),str) for o in topic['options']):
-                        raise ValueError('题干或选项文字损坏')
-                    if row[3] != exact_key(topic):
-                        raise ValueError('精确题目索引不一致')
-                    _validate_saved(answer)
-                    if ('test_protocol_version' in topic
-                            and (type(topic['test_protocol_version']) is not int or topic['test_protocol_version'] != 1)):
-                        raise ValueError('测试题目协议版本不兼容')
-                    if topic.get('test_protocol_version') == 1:
-                        try:
-                            from .test_protocol import normalize_topic
-                        except ImportError:
-                            from test_protocol import normalize_topic
-                        try:
-                            checked = normalize_topic({**topic, 'topic_code':'stored-record'})
-                        except Exception as exc:
-                            raise ValueError('测试题目协议字段损坏') from exc
-                        if snapshot(checked) != snapshot(topic):
-                            raise ValueError('测试题目适配字段不一致')
-                        pending_subset = (row[4] == 'pending' and answer.get('kind') == 'choices'
-                                          and map_answer({**topic, 'answer_num':None}, answer) is not None)
-                        if map_answer(topic, answer) is None and not pending_subset:
-                            raise ValueError('测试答案不能映射到保存题目')
+                    _checked_record(row)
                 for table, field in [('legacy','value_json'),('knowledge','answer_json'),('rejections','answer_json'),('observations','detail_json')]:
                     for row in con.execute(f'SELECT {field} FROM {table}'):
                         parsed = json.loads(row[0])
@@ -619,6 +770,26 @@ class BankStore:
                             _validate_saved(parsed)
             except (ValueError, TypeError, KeyError) as exc:
                 raise BankError(f'词库记录损坏: {exc}') from exc
+
+    def check_ready(self):
+        """Task children validate records on read after the service's full check."""
+        with self.connection() as con:
+            marker = con.execute("SELECT value FROM metadata WHERE key='migration'").fetchone()
+            try:
+                metadata = json.loads(marker[0]) if marker else {}
+                if (type(metadata.get('count')) is not int or metadata['count'] < 0
+                        or not re.fullmatch(r'[0-9a-f]{64}', metadata.get('sha256', ''))):
+                    raise ValueError('迁移标记缺失或损坏')
+                con.execute('SELECT topic_json,answer_json,raw_answer_json,exact_key,verification FROM records LIMIT 0')
+            except (ValueError, TypeError, KeyError) as exc:
+                raise BankError(f'词库尚未准备好: {exc}') from exc
+
+    def counts(self):
+        with self.connection() as con:
+            stages = dict(con.execute('SELECT stage,COUNT(*) FROM records GROUP BY stage'))
+            marker = json.loads(con.execute("SELECT value FROM metadata WHERE key='migration'").fetchone()[0])
+            return {'formal': stages.get('formal', 0), 'cache': stages.get('cache', 0),
+                    'historical': stages.get('historical', 0), 'legacy': marker['count']}
 
     def status(self):
         with self.connection() as con:
@@ -638,18 +809,31 @@ class BankStore:
         if verification not in ("pending", "confirmed", "official"):
             raise BankError("未知验证状态")
         saved = encode_answer(topic, answer)
+        if (_ambiguous_answer(topic, saved) or (map_answer(topic, normalized(saved)) is None
+                and saved['kind'] != 'choices')):
+            print('[词库暂不学习] 答案文字不能唯一映射到选项')
+            return None
         expected = topic.get('answer_num')
-        if saved['kind'] == 'choices' and (not complete or (isinstance(expected, int) and len(answer) != expected)):
+        if saved['kind'] == 'choices' and (not complete or type(expected) is not int
+                or len(answer) != expected or not (detail or {}).get('fully_verified')):
             verification = 'pending'
         with self.transaction() as con:
             record_id = self._insert(con, topic, saved, answer, 'cache', verification, source)
             con.execute("INSERT INTO observations(record_id,exact_key,outcome,detail_json,created_at) VALUES(?,?,?,?,?)",
                         (record_id, exact_key(topic), verification, dump(detail or {}), now()))
+            # Only this observation can trigger promotion, never a retained old flag.
             if verification in ('confirmed', 'official'):
-                con.execute("DELETE FROM rejections WHERE scope_key=? AND answer_json=?", (scope_key(topic), dump(normalized(saved))))
+                self._index(con, record_id)
+                row = con.execute('SELECT * FROM records WHERE id=?', (record_id,)).fetchone()
+                if self._promotion_verdict(con, row) in {'eligible', 'duplicate'}:
+                    record_id = self._promote_row(con, row)
             return record_id
 
     def record_definitions(self, topic):
+        options = topic.get('options') or []
+        texts = [norm(option.get('content')) for option in options]
+        if not texts or not all(texts) or len(set(texts)) != len(texts):
+            return []
         ids = []
         with self.transaction() as con:
             for i, opt in enumerate(topic.get('options') or []):
@@ -660,6 +844,11 @@ class BankStore:
                 con.execute('INSERT INTO observations(record_id,exact_key,outcome,detail_json,created_at) VALUES(?,?,?,?,?)',
                             (record_id, exact_key(topic), 'official', dump({'definition_index':i}), now()))
                 ids.append(record_id)
+            # Evaluate the complete group before moving any member.
+            rows = [con.execute('SELECT * FROM records WHERE id=?', (rid,)).fetchone() for rid in ids]
+            review = _RecordReview(self, con)
+            if all(review.verdict(row) in {'eligible', 'duplicate'} for row in rows):
+                ids = [self._promote_row(con, row) for row in rows]
         return ids
 
     def legacy_issues(self):
@@ -668,6 +857,8 @@ class BankStore:
 
     def reject(self, topic, answer, *, detail=None):
         saved = encode_answer(topic, answer)
+        if _ambiguous_answer(topic, saved):
+            return
         with self.transaction() as con:
             con.execute("INSERT OR REPLACE INTO rejections VALUES(?,?,?)", (scope_key(topic), dump(normalized(saved)), now()))
             con.execute("INSERT INTO observations(exact_key,outcome,detail_json,created_at) VALUES(?,?,?,?)",
@@ -679,26 +870,117 @@ class BankStore:
             return bool(con.execute('SELECT 1 FROM rejections WHERE scope_key=? AND answer_json=?',
                                     (scope_key(topic), dump(normalized(saved)))).fetchone())
 
+    @staticmethod
+    def _definition(row, topic):
+        return row['source'] == 'official_definitions' and topic.get('topic_mode') == 0
+
+    def _promotion_verdict(self, con, row):
+        return _RecordReview(self, con).verdict(row)
+
+    def _promote_row(self, con, row):
+        formal = con.execute("SELECT id FROM records WHERE exact_key=? AND answer_json=? AND stage='formal'",
+                             (row['exact_key'], row['answer_json'])).fetchone()
+        if formal and formal['id'] != row['id']:
+            con.execute('UPDATE observations SET record_id=? WHERE record_id=?', (formal['id'], row['id']))
+            con.execute('DELETE FROM records WHERE id=?', (row['id'],))
+            target_id = formal['id']
+        else:
+            con.execute("UPDATE records SET stage='formal' WHERE id=?", (row['id'],))
+            target_id = row['id']
+        self._index(con, target_id)
+        return target_id
+
+    def _local_snapshot(self, locked_connection):
+        """A separate reader can copy the state held by BEGIN IMMEDIATE."""
+        folder = self.path.parent / 'local_backups'
+        folder.mkdir(parents=True, exist_ok=True)
+        target = folder / f'before-auto-promote-{uuid.uuid4().hex}.sqlite3'
+        try:
+            with closing(sqlite3.connect(self.path.as_uri() + '?mode=ro', uri=True)) as source:
+                with closing(sqlite3.connect(target)) as dest:
+                    source.backup(dest)
+            backup = BankStore(target)
+            backup.validate()
+            with backup.connection() as con:
+                if self._fingerprint(self._data(con)) != self._fingerprint(self._data(locked_connection)):
+                    raise BankError('本地快照与待处理词库不一致，补入已取消')
+        except BaseException:
+            target.unlink(missing_ok=True)
+            raise
+        return str(target)
+
+    def auto_promote(self, apply=False):
+        self.validate()
+        if apply:
+            self.ensure_indexes()
+        with self.operation(), self.connection() as con:
+            con.execute('BEGIN IMMEDIATE' if apply else 'BEGIN')
+            try:
+                rows = con.execute("SELECT * FROM records WHERE stage='cache' ORDER BY id").fetchall()
+                review = _RecordReview(self, con)
+                classified = [(row, review.verdict(row)) for row in rows]
+                counts = dict(Counter(verdict for _, verdict in classified))
+                candidates = [row for row, verdict in classified if verdict in {'eligible', 'duplicate'}]
+                backup = self._local_snapshot(con) if apply and candidates else None
+                for row in candidates if apply else []:
+                    self._promote_row(con, row)
+                con.commit()
+                return {'counts': counts, 'total': len(rows), 'eligible': len(candidates),
+                        'promoted': len(candidates) if apply else 0, 'backup': backup,
+                        'skipped': len(rows) - len(candidates)}
+            except BaseException:
+                con.rollback()
+                raise
+
     def lookup(self, topic):
         key, skey, scope = exact_key(topic), semantic_key(topic), scope_key(topic)
         reasons = []
         with self.connection() as con:
             con.execute('BEGIN')
             rejected = {r[0] for r in con.execute("SELECT answer_json FROM rejections WHERE scope_key=?", (scope,))}
+            review = _RecordReview(self, con)
 
             def resolve(rows, source):
-                candidates = {}
+                candidates, accepted, blocked = {}, [], False
                 for row in rows:
-                    saved = json.loads(row['answer_json'])
-                    if row['answer_json'] in rejected:
+                    encoded = row['mapped_answer'] if 'mapped_answer' in row.keys() else row['answer_json']
+                    saved = json.loads(encoded)
+                    _validate_saved(saved)
+                    answer = map_answer(topic, saved)
+                    if 'topic_json' in row.keys():
+                        try:
+                            origin, original_saved = review.topic(row)
+                            verdict = review.verdict(row) if row['stage'] != 'historical' else 'eligible'
+                        except (ValueError, TypeError, KeyError) as exc:
+                            raise BankError(f'词库记录损坏: {exc}') from exc
+                        if _ambiguous_answer(origin, original_saved):
+                            reasons.append('旧版同名选项记录不可复用')
+                            continue
+                        if verdict not in {'eligible', 'duplicate'}:
+                            reasons.append({'missing_evidence': '缺少验证记录', 'conflict': '已验证答案存在冲突',
+                                            'incomplete_group': '官方释义组不完整或存在冲突',
+                                            'rejected': '对应答案已被服务器否定',
+                                            'pending': '答案尚未验证', 'ambiguous': '答案无法复用'}[verdict])
+                            blocked |= answer is not None and verdict in {'conflict', 'incomplete_group'}
+                            continue
+                        if con.execute('SELECT 1 FROM rejections WHERE scope_key=? AND answer_json=?',
+                                       (scope_key(origin), row['answer_json'])).fetchone():
+                            continue
+                    if encoded in rejected:
                         reasons.append('对应答案已被服务器否定')
                         continue
-                    answer = map_answer(topic, saved)
                     if answer is not None:
                         candidates[dump(answer)] = answer
+                        accepted.append(row)
                     else:
                         reasons.append('答案无法唯一映射到当前选项')
+                if blocked:
+                    return Match(reason='；'.join(dict.fromkeys(reasons)))
                 if len(candidates) == 1:
+                    if accepted and 'stage' in accepted[0].keys() and source == '正式词库':
+                        formal = [r for r in accepted if r['stage'] == 'formal']
+                        source = ('精确题库' if any(r['exact_key'] == key for r in formal)
+                                  else '正式词库') if formal else '临时缓存'
                     return Match(next(iter(candidates.values())), source, '')
                 if len(candidates) > 1:
                     reasons.append('多个答案无法消歧')
@@ -706,18 +988,22 @@ class BankStore:
                     return Match(reason='；'.join(dict.fromkeys(reasons)))
                 return None
 
-            for stage, label in [('formal', '精确题库'), ('cache', '临时缓存')]:
-                rows = con.execute("SELECT answer_json FROM records WHERE exact_key=? AND stage=? AND verification IN ('confirmed','official')", (key,stage)).fetchall()
-                hit = resolve(rows, label)
-                if hit:
-                    return hit
+            rows = con.execute("""SELECT * FROM records WHERE verification IN ('confirmed','official')
+                AND (exact_key=? OR (semantic_key IS NOT NULL AND semantic_key=?))""", (key, skey)).fetchall()
+            if skey:
+                rows += con.execute("""SELECT r.*,k.answer_json AS mapped_answer FROM knowledge k
+                    JOIN records r ON r.id=k.origin_id WHERE k.semantic_key=?
+                    AND r.verification IN ('confirmed','official')""", (skey,)).fetchall()
+            hit = resolve(rows, '正式词库')
+            if hit:
+                return hit
             # Curated knowledge precedes unverified historical candidates.
             if skey:
-                for stage, label in [('formal', '正式词库'), ('historical', '历史词库候选')]:
+                for stage, label in [('historical', '历史词库候选')]:
                     history_key = json.loads(skey)
                     if stage == 'historical' and is_collocation(topic):
                         history_key[-1] = None
-                    rows = con.execute("SELECT k.answer_json FROM knowledge k JOIN records r ON r.id=k.origin_id WHERE k.semantic_key=? AND r.stage=?", (dump(history_key),stage)).fetchall()
+                    rows = con.execute("SELECT r.*,k.answer_json AS mapped_answer FROM knowledge k JOIN records r ON r.id=k.origin_id WHERE k.semantic_key=? AND r.stage=?", (dump(history_key),stage)).fetchall()
                     hit = resolve(rows, label)
                     if hit:
                         return hit
@@ -749,21 +1035,32 @@ class BankStore:
                 return hit
         return Match(reason='；'.join(dict.fromkeys(reasons)) or '词库没有兼容记录')
 
-    def preview(self, ids=None):
+    def preview(self, ids=None, *, limit=None, offset=0):
+        if offset < 0 or (limit is not None and limit < 0):
+            raise BankError('分页数量不能小于0')
         with self.connection() as con:
-            rows = con.execute("SELECT * FROM records WHERE stage='cache' ORDER BY id").fetchall()
+            con.execute('BEGIN')
+            where, values = "stage='cache'", []
+            if ids is not None:
+                if not ids:
+                    return []
+                where += ' AND id IN (' + ','.join('?' for _ in ids) + ')'
+                values.extend(sorted(ids))
+            query = f'SELECT * FROM records WHERE {where} ORDER BY id'
+            if limit is not None or offset:
+                query += ' LIMIT ? OFFSET ?'
+                values.extend((-1 if limit is None else limit, offset))
+            rows = con.execute(query, values).fetchall()
             out = []
+            review = _RecordReview(self, con)
             for row in rows:
-                if ids is not None and row['id'] not in ids:
-                    continue
-                formal = con.execute("SELECT answer_json FROM records WHERE exact_key=? AND stage='formal'", (row['exact_key'],)).fetchall()
-                skey_answers = {r[0] for r in con.execute("SELECT answer_json FROM knowledge WHERE semantic_key=?", (row['semantic_key'],))}
                 topic = json.loads(row['topic_json'])
-                banned = con.execute("SELECT 1 FROM rejections WHERE scope_key=? AND answer_json=?", (scope_key(topic), row['answer_json'])).fetchone()
-                verdict = '待验证' if row['verification']=='pending' or banned else (
-                    '重复' if row['answer_json'] in {r[0] for r in formal} else
-                    '冲突（保留候选）' if any(x != row['answer_json'] for x in skey_answers) or formal else '新增')
-                out.append({'id':row['id'], 'classification':verdict, 'verification':row['verification'],
+                verdict = review.verdict(row)
+                labels = {'eligible': '新增', 'duplicate': '重复', 'pending': '待验证',
+                          'missing_evidence': '缺少验证记录', 'rejected': '已否定',
+                          'ambiguous': '不可复用（选项歧义）', 'conflict': '冲突（保留候选）',
+                          'incomplete_group': '官方释义组不完整'}
+                out.append({'id':row['id'], 'classification':labels[verdict], 'auto_status':verdict, 'verification':row['verification'],
                             'stem':topic['stem'].get('content',''), 'remark':topic['stem'].get('remark',''),
                             'answer':json.loads(row['answer_json']), 'cross_task':bool(row['semantic_key']), 'source':row['source']})
             return out
@@ -824,7 +1121,8 @@ class BankStore:
                     continue
                 topic = json.loads(row['topic_json'])
                 banned = con.execute("SELECT 1 FROM rejections WHERE scope_key=? AND answer_json=?", (scope_key(topic),row['answer_json'])).fetchone()
-                if row['verification'] not in ('confirmed','official') or banned:
+                if (row['verification'] not in ('confirmed','official') or banned
+                        or self._promotion_verdict(con, row) not in {'eligible', 'duplicate', 'conflict'}):
                     skipped.append(row['id'])
                     continue
                 formal = con.execute("SELECT id FROM records WHERE exact_key=? AND answer_json=? AND stage='formal'", (row['exact_key'],row['answer_json'])).fetchone()
@@ -889,6 +1187,7 @@ class BankStore:
                 else:
                     self._restore_json(source_path, temp)
                 BankStore(temp).validate()
+                BankStore(temp).ensure_indexes()
                 previous = self.backup('before-restore') if self.path.exists() else None
                 if previous:
                     with self.transaction() as con:
@@ -950,8 +1249,13 @@ def default_store():
     return store
 
 
-def prepare_default_store():
+def prepare_default_store(*, full=True):
     store = BankStore()
-    store.migrate()
-    store.validate()
+    if full or not store.path.exists():
+        store.migrate()
+        store.validate()
+        # Add only indexes to databases created by earlier versions.
+        store.ensure_indexes()
+    else:
+        store.check_ready()
     return store

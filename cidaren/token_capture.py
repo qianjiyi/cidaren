@@ -16,7 +16,8 @@ import tempfile
 import threading
 import time
 import uuid
-from dataclasses import asdict, dataclass
+from contextlib import contextmanager
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Callable
 
@@ -27,6 +28,10 @@ if sys.platform == "win32":  # pragma: no branch - the first release is Windows-
 
 ACTIVE_STATES = {"starting", "waiting", "validating", "cancelling"}
 CAPTURE_SERVER = "127.0.0.1:8888"
+
+
+class ProxyInUseError(RuntimeError):
+    pass
 
 
 def _atomic_write_json(path: Path, payload: dict) -> None:
@@ -72,28 +77,40 @@ class WindowsProxySettings:
                 override=str(value("ProxyOverride", "")),
             )
 
-    def write(self, snapshot: ProxySnapshot) -> None:
+    def write(self, snapshot: ProxySnapshot, *, before_write=None) -> None:
         self._require_windows()
+        current = self.read()
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, self.REGISTRY_PATH, 0, winreg.KEY_WRITE) as key:
-            winreg.SetValueEx(key, "ProxyEnable", 0, winreg.REG_DWORD, int(snapshot.enabled))
-            winreg.SetValueEx(key, "ProxyServer", 0, winreg.REG_SZ, snapshot.server)
-            winreg.SetValueEx(key, "ProxyOverride", 0, winreg.REG_SZ, snapshot.override)
+            for name, field, kind in [('ProxyEnable', 'enabled', winreg.REG_DWORD),
+                                      ('ProxyServer', 'server', winreg.REG_SZ),
+                                      ('ProxyOverride', 'override', winreg.REG_SZ)]:
+                value = getattr(snapshot, field)
+                current = replace(current, **{field: value})
+                if before_write is not None:
+                    before_write(current)  # Persist intent before each non-atomic registry write.
+                winreg.SetValueEx(key, name, 0, kind, int(value) if field == 'enabled' else value)
         self._notify()
 
     @staticmethod
     def _notify() -> None:
         internet_set_option = ctypes.windll.Wininet.InternetSetOptionW
-        internet_set_option(0, 39, 0, 0)  # INTERNET_OPTION_SETTINGS_CHANGED
-        internet_set_option(0, 37, 0, 0)  # INTERNET_OPTION_REFRESH
+        if not internet_set_option(0, 39, 0, 0) or not internet_set_option(0, 37, 0, 0):
+            raise OSError('Windows 未确认代理设置更新，请重试恢复')
 
-    def enable_capture(self) -> None:
+    def enable_capture(self, *, before_write=None) -> None:
         current = self.read()
-        self.write(ProxySnapshot(True, CAPTURE_SERVER, current.override or "<local>"))
+        self.write(ProxySnapshot(True, CAPTURE_SERVER, current.override or "<local>"), before_write=before_write)
 
-    def restore_if_owned(self, original: ProxySnapshot) -> tuple[bool, str]:
+    def restore_if_owned(self, original: ProxySnapshot, *, owned_states=(), before_write=None) -> tuple[bool, str]:
         current = self.read()
-        if current.enabled and current.server.lower() == CAPTURE_SERVER:
-            self.write(original)
+        if current == original:
+            self._notify()
+            return True, "原代理设置已恢复"
+        owned = current in owned_states if owned_states else current.enabled and current.server.lower() == CAPTURE_SERVER
+        if owned:
+            self.write(original, before_write=before_write)
+            if self.read() != original:
+                raise OSError('代理设置写入后核对失败，保留恢复记录')
             return True, "原代理设置已恢复"
         return False, "检测到代理设置已被其他程序修改，未覆盖当前设置"
 
@@ -137,6 +154,7 @@ class CaptureManager:
         timeout_seconds: float = 120,
         proxy: WindowsProxySettings | None = None,
         proxy_port: int = 8888,
+        lease_path: Path | None = None,
     ) -> None:
         self.base_dir = Path(base_dir)
         self.data_dir = self.base_dir / ".capture"
@@ -150,6 +168,9 @@ class CaptureManager:
         self.timeout_seconds = timeout_seconds
         self.proxy_port = proxy_port
         self.proxy = proxy or WindowsProxySettings()
+        # Windows proxy settings are shared by all checkouts under this user.
+        self.lease_path = Path(lease_path or Path(tempfile.gettempdir()) / 'cidaren-proxy-owner.lock')
+        self._proxy_lock = threading.Lock()
         self._lock = threading.RLock()
         self._cancel = threading.Event()
         self._thread: threading.Thread | None = None
@@ -222,23 +243,81 @@ class CaptureManager:
                     process.kill()
                 except Exception:
                     pass
+        thread = self._thread
+        if thread is not None and thread is not threading.current_thread() and thread.is_alive():
+            thread.join(timeout=3)
         self.recover_stale_proxy()
 
-    def recover_stale_proxy(self) -> None:
+    @contextmanager
+    def _proxy_lease(self):
+        if not self._proxy_lock.acquire(blocking=False):
+            raise ProxyInUseError('本实例正在使用代理，恢复由当前抓取任务负责')
+        handle, locked = None, False
+        try:
+            self.lease_path.parent.mkdir(parents=True, exist_ok=True)
+            handle = self.lease_path.open('a+b')
+            handle.seek(0, os.SEEK_END)
+            if not handle.tell():
+                handle.write(b'0')
+                handle.flush()
+            handle.seek(0)
+            try:
+                if os.name == 'nt':
+                    import msvcrt
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                raise ProxyInUseError('另一个控制台正在获取鉴权，请等待其完成') from None
+            locked = True
+            yield
+        finally:
+            try:
+                if locked:
+                    handle.seek(0)
+                    if os.name == 'nt':
+                        msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+                    else:
+                        fcntl.flock(handle, fcntl.LOCK_UN)
+            finally:
+                if handle is not None:
+                    handle.close()
+                self._proxy_lock.release()
+
+    def recover_stale_proxy(self) -> bool:
+        try:
+            with self._proxy_lease():
+                return self._recover_stale_proxy()
+        except ProxyInUseError:
+            return False
+
+    def _remember_proxy_state(self, record, state):
+        states = record.setdefault('owned_states', [])
+        if asdict(state) not in states:
+            states.append(asdict(state))
+            _atomic_write_json(self.recovery_path, record)
+
+    def _recover_stale_proxy(self) -> bool:
         if not self.recovery_path.exists():
-            return
+            return True
         try:
             record = json.loads(self.recovery_path.read_text(encoding="utf-8"))
             original = ProxySnapshot(**record["original"])
-            restored, message = self.proxy.restore_if_owned(original)
+            states = tuple(ProxySnapshot(**state) for state in record.get('owned_states', []))
+            restored, message = self.proxy.restore_if_owned(original, owned_states=states,
+                before_write=lambda state: self._remember_proxy_state(record, state))
             outcome = "restored" if restored else "skipped_external_change"
         except Exception as exc:
             outcome, message = "failed", f"恢复代理失败: {exc}"
         self._write_recovery_history(outcome, message)
+        if outcome != 'restored':
+            return False
         try:
             self.recovery_path.unlink()
         except FileNotFoundError:
             pass
+        return True
 
     def _write_recovery_history(self, outcome: str, message: str) -> None:
         _atomic_write_json(
@@ -360,6 +439,13 @@ class CaptureManager:
                 pass
 
     def _run(self) -> None:
+        try:
+            with self._proxy_lease():
+                self._run_capture()
+        except Exception as exc:
+            self._set_status('failed', str(exc))
+
+    def _run_capture(self) -> None:
         process = None
         original = None
         proxy_enabled = False
@@ -367,7 +453,8 @@ class CaptureManager:
         try:
             if sys.platform != "win32":
                 raise RuntimeError("Token 获取功能首版仅支持 Windows")
-            self.recover_stale_proxy()
+            if not self._recover_stale_proxy():
+                raise RuntimeError('上次代理恢复失败，请修复后重试；原代理恢复记录已保留')
             if not self._port_available():
                 raise RuntimeError(f"端口 {self.proxy_port} 已被占用，无法启动抓取服务")
             self.data_dir.mkdir(parents=True, exist_ok=True)
@@ -385,12 +472,11 @@ class CaptureManager:
                 raise InterruptedError
 
             original = self.proxy.read()
-            _atomic_write_json(
-                self.recovery_path,
-                {"capture_id": capture_id, "original": asdict(original), "capture_server": CAPTURE_SERVER},
-            )
-            self.proxy.enable_capture()
+            record = {"version": 2, "capture_id": capture_id, "original": asdict(original),
+                      "capture_server": CAPTURE_SERVER, "owned_states": [asdict(original)]}
+            _atomic_write_json(self.recovery_path, record)
             proxy_enabled = True
+            self.proxy.enable_capture(before_write=lambda state: self._remember_proxy_state(record, state))
             self._set_status("waiting", "请在 PC 微信中打开词达人学生端，等待自动获取…")
 
             deadline = time.time() + self.timeout_seconds
@@ -412,21 +498,20 @@ class CaptureManager:
 
             self._terminate_process(process)
             if proxy_enabled and original:
-                restored, restore_message = self.proxy.restore_if_owned(original)
+                if not self._recover_stale_proxy():
+                    raise RuntimeError('恢复代理失败，原设置已保留，请重试恢复')
                 proxy_enabled = False
-                self._write_recovery_history("restored" if restored else "skipped_external_change", restore_message)
-                try:
-                    self.recovery_path.unlink()
-                except FileNotFoundError:
-                    pass
 
             self._set_status("validating", "已获取完整字段，正在验证账号…")
             valid, validation_message = self.validate_credentials(credentials)
-            if not valid:
-                self._set_status("failed", f"鉴权验证失败：{validation_message}；原配置未改动")
-                return
-            self.save_credentials(credentials)
-            self._set_status("succeeded", f"鉴权已保存并验证成功：{validation_message}")
+            with self._lock:
+                if self._cancel.is_set():
+                    raise InterruptedError
+                if not valid:
+                    self._set_status("failed", f"鉴权验证失败：{validation_message}；原配置未改动")
+                    return
+                self.save_credentials(credentials)
+                self._set_status("succeeded", f"鉴权已保存并验证成功：{validation_message}")
         except InterruptedError:
             self._set_status("cancelled", "已取消获取并恢复代理设置")
         except Exception as exc:
@@ -435,13 +520,9 @@ class CaptureManager:
             self._terminate_process(process)
             if proxy_enabled and original:
                 try:
-                    restored, restore_message = self.proxy.restore_if_owned(original)
-                    self._write_recovery_history("restored" if restored else "skipped_external_change", restore_message)
-                except Exception as exc:
-                    self._write_recovery_history("failed", f"恢复代理失败: {exc}")
-                try:
-                    self.recovery_path.unlink()
-                except FileNotFoundError:
+                    if not self._recover_stale_proxy():
+                        self._set_status('failed', '恢复代理失败，原代理恢复记录已保留，请重试恢复')
+                except OSError:
                     pass
             try:
                 self.result_path.unlink()

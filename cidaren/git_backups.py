@@ -139,7 +139,7 @@ class GitBackups:
         self._run('fetch', '--no-tags', '--no-write-fetch-head', self.remote, commit)
 
     def _source_files(self):
-        names = self._run('ls-files', '-z', '--cached', '--others', '--exclude-standard').split(b'\0')
+        names = self._run('ls-files', '-z', '--cached').split(b'\0')
         files = {}
         for raw in names:
             if not raw:

@@ -14,6 +14,7 @@ try:
     from .task_lists import read_class_tasks
     from .task_safety import SafetyError, SafetyPaused, SafetyStore, account_key
     from .network import create_session, llm_session, close_thread_sessions, proxy_mode, request_json, NetworkError
+    from .rule_observer import record_observation
 except ImportError:  # pragma: no cover
     from config import get_missing_auth_fields, get_runtime_config
     from bank_store import BankError, default_store, prepare_default_store, encode_answer, tag_for_option, norm
@@ -21,6 +22,7 @@ except ImportError:  # pragma: no cover
     from task_lists import read_class_tasks
     from task_safety import SafetyError, SafetyPaused, SafetyStore, account_key
     from network import create_session, llm_session, close_thread_sessions, proxy_mode, request_json, NetworkError
+    from rule_observer import record_observation
 
 SALT = "ajfajfamsnfaflfasakljdlalkflak"
 VERSION = "2.7.0.260507_01"
@@ -931,24 +933,32 @@ def _remember(bank, topic, answer, source, verification='pending', *, complete=T
     return None
 
 
-def _select_answer(bank, topic, word_defs):
+def _select_answer(bank, topic, word_defs, *, observation=None):
     hit = bank.lookup(topic)
     if hit.answer is not None:
         return hit.answer, hit.source
     print(f"    [词库未命中] {hit.reason}")
+    if observation is not None and topic.get('topic_mode') == 11:
+        observation['active'] = True
+        record_observation(topic, observation['task_kind'])
     for source, provider in [('规则', _match_answer), ('LLM', _llm_answer)]:
         if source == 'LLM':
             print('    [LLM回退] 词库未命中，规则未提供可用答案')
         answer = provider(topic, word_defs)
         if _is_collocation(topic) and answer is not None and not isinstance(answer, list):
             answer = [answer]
+        if _is_collocation(topic) and (not isinstance(answer, list)
+                or len({str(tag) for tag in answer}) != topic.get('answer_num')):
+            continue
         if answer is not None and _valid_answer(topic, answer) and not bank.is_rejected(topic, answer):
             return answer, source
-    opts = topic.get('options') or []
-    answer = tag_for_option(opts[0], 0) if opts else 0
-    if _is_collocation(topic):
-        answer = [answer]
-    return answer, '猜测'
+    for index, option in enumerate(topic.get('options') or []):
+        answer = tag_for_option(option, index)
+        if _is_collocation(topic):
+            continue  # A partial set cannot establish a multiple-choice answer.
+        if _valid_answer(topic, answer) and not bank.is_rejected(topic, answer):
+            return answer, '猜测'
+    return None, '没有未被否定的有效答案'
 
 
 def _verification_data(response):
@@ -1031,7 +1041,8 @@ def _verify_question(client, topic, task_kind, bank, word_defs):
     answer_num = _strict_int(topic.get("answer_num")) if multiple else 1
     if multiple and (answer_num is None or not 1 <= answer_num <= len(opts)):
         client.pause("多选题所需答案数量无效，未发送答案")
-    answer, source = _select_answer(bank, topic, word_defs)
+    observation = {'task_kind': task_kind}
+    answer, source = _select_answer(bank, topic, word_defs, observation=observation)
     if not _valid_answer(topic, answer):
         client.pause("无法映射有效答案，未发送验证请求")
     _remember(bank, topic, answer, source, complete=not multiple)
@@ -1050,22 +1061,26 @@ def _verify_question(client, topic, task_kind, bank, word_defs):
         if data["answer_result"] == 1:
             if chosen not in verified:
                 verified.append(chosen)
-        elif _valid_answer(topic, answer):
-            bank.reject(topic, answer, detail={"failed_tag": chosen} if multiple else None)
+        elif _valid_answer(topic, answer if multiple else chosen):
+            bank.reject(topic, answer if multiple else chosen, detail={"failed_tag": chosen} if multiple else None)
         selected.append(chosen)
         corrections = _corrections(topic, data)
         for corrected in corrections:
             _remember(bank, topic, corrected, "服务器纠错", complete=False if multiple else True)
         if data["over_status"] == 1:
             if multiple:
-                if len(verified) != answer_num:
-                    client.pause("多选题虽已结束，但答案集合未完整验证，未保存本题")
-                _remember(bank, topic, verified, source, "confirmed", complete=True,
-                          detail={"fully_verified": True, "verified_tags": verified})
+                if (data['answer_result'] != 1 or len(verified) != answer_num
+                        or data.get('clean_status') in {0, 1}):
+                    print('    [词库暂不学习] 多选结束响应尚不能确认完整答案集合')
+                else:
+                    _remember(bank, topic, verified, source, "confirmed", complete=True,
+                              detail={"fully_verified": True, "verified_tags": verified})
                 display = ",".join(_disp_answer(opts, tag, topic["topic_mode"]) for tag in verified)
             else:
                 if data["answer_result"] == 1:
                     _remember(bank, topic, chosen, source, "confirmed")
+                    if observation.get('active'):
+                        record_observation(topic, task_kind, confirmed=chosen)
                 display = _disp_answer(opts, chosen, topic["topic_mode"])
             return data["answer_result"] == 1, display, source
         # clean_status=2 preserves the current selection. Other values reset it.
@@ -1090,7 +1105,7 @@ def _run_quiz(client, task_id, release_id, task_kind, course_id, list_id, task_t
     if client.task_type != (3 if task_kind == "study" else 1):
         raise _denied("普通学习答题函数不能执行测试")
     word_defs = {}
-    counts = bank.status()
+    counts = bank.counts()
     print(f"📚 精确题库 {counts['formal']} 条，临时缓存 {counts['cache']} 条，历史原文 {counts['legacy']} 条")
     if task_kind == "study":
         response = client.study_start_answer(task_id, course_id, list_id, task_type=task_type, grade=grade)
@@ -1125,7 +1140,7 @@ def _run_quiz(client, task_id, release_id, task_kind, course_id, list_id, task_t
             spent = random.randint(2000, 4000)
         saved = client.study_submit(client._current_code, spent) if task_kind == "study" else client.submit(client._current_code, spent)
         if _response_code(saved) == 20001:
-            counts = bank.status()
+            counts = bank.counts()
             print(f"🎉 本组选词练习已结束，精确题库 {counts['formal']} 条，临时缓存 {counts['cache']} 条；刷新任务状态后可继续选择")
             return
         saved_data = _task_data(saved, "提交答题")

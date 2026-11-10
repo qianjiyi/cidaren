@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import json
+import hashlib
+import hmac
 import os
 import tempfile
+import threading
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -64,6 +67,63 @@ DEFAULT_CONFIG = {
 }
 
 REQUIRED_AUTH_FIELDS = ("USERTOKEN", "ABC", "AUTH_V")
+SECRET_FIELDS = (*REQUIRED_AUTH_FIELDS, 'USER_AGENT', 'LLM_KEY', 'VOCABGO_PROXY_URL', 'LLM_PROXY_URL')
+CONFIG_LOCK = threading.RLock()
+_REVISION_KEY = os.urandom(32)
+
+
+def public_config(config):
+    def revision(keys):
+        raw = json.dumps([config.get(key, '') for key in keys], ensure_ascii=False).encode()
+        return hmac.new(_REVISION_KEY, raw, hashlib.sha256).hexdigest()
+    visible = {key: config.get(key, '') for key in CONFIG_FIELDS if key not in SECRET_FIELDS}
+    # Older manually edited URLs can contain credentials or query tokens.
+    try:
+        parsed = urlsplit(visible['LLM_URL'])
+        if parsed.username or parsed.password or parsed.query or parsed.fragment:
+            visible['LLM_URL'] = ''
+    except ValueError:
+        visible['LLM_URL'] = ''
+    task_keys = (*REQUIRED_AUTH_FIELDS, 'USER_AGENT', 'COURSE_ID', 'STUDY_GRADE',
+                 'VOCABGO_PROXY_MODE', 'VOCABGO_PROXY_URL')
+    return {'config': visible, 'secret_status': {key: bool(config.get(key)) for key in SECRET_FIELDS},
+            'config_version': revision(CONFIG_FIELDS), 'task_version': revision(task_keys)}
+
+
+def save_web_config(payload):
+    if not isinstance(payload, dict):
+        raise ValueError('配置必须是 JSON 对象')
+    with CONFIG_LOCK:
+        current = get_runtime_config()
+        version = payload.get('config_version')
+        if not isinstance(version, str) or not hmac.compare_digest(version.encode('utf-8'), public_config(current)['config_version'].encode('ascii')):
+            raise ValueError('配置已变化，请重新读取后保存')
+        clears = payload.get('clear_secrets', [])
+        if not isinstance(clears, list) or any(key not in SECRET_FIELDS for key in clears):
+            raise ValueError('清除字段不合法')
+        changes = {key: value for key, value in payload.items() if key in CONFIG_FIELDS}
+        if any(not isinstance(value, str) for value in changes.values()):
+            raise ValueError('配置字段必须是文字')
+        changes = {key: value.strip() for key, value in changes.items()}
+        for key in SECRET_FIELDS:
+            if key in clears:
+                changes[key] = ''
+            elif not changes.get(key, '').strip():
+                changes.pop(key, None)
+        target = changes.get('LLM_URL', current.get('LLM_URL', '')).strip()
+        try:
+            previous, parsed = urlsplit(current.get('LLM_URL', '')), urlsplit(target)
+            if target and (parsed.scheme not in {'http', 'https'} or not parsed.hostname
+                           or parsed.username or parsed.password or parsed.query or parsed.fragment):
+                raise ValueError
+            old_origin = (previous.scheme, previous.hostname, previous.port or (443 if previous.scheme == 'https' else 80))
+            new_origin = (parsed.scheme, parsed.hostname, parsed.port or (443 if parsed.scheme == 'https' else 80))
+        except ValueError:
+            raise ValueError('模型地址需要有效的 HTTP(S) 地址，不能包含凭据或查询参数') from None
+        if (old_origin != new_origin and current.get('LLM_KEY')
+                and changes.get('LLM_KEY', current['LLM_KEY'].strip()) == current['LLM_KEY'].strip()):
+            raise ValueError('模型网关已更换，请重新填写新的 Key 或明确清除原 Key')
+        return save_runtime_config(changes)
 
 
 def _parse_env_value(raw: str) -> str:
@@ -106,18 +166,24 @@ def load_env_file() -> dict[str, str]:
 
 
 def get_runtime_config() -> dict[str, str]:
-    config = dict(DEFAULT_CONFIG)
-    config.update(load_env_file())
-    for key in CONFIG_FIELDS:
-        if key in os.environ:
-            config[key] = os.environ[key]
-    return config
+    with CONFIG_LOCK:
+        config = dict(DEFAULT_CONFIG)
+        config.update(load_env_file())
+        for key in CONFIG_FIELDS:
+            if key in os.environ:
+                config[key] = os.environ[key]
+        return config
 
 
 def save_runtime_config(payload: dict[str, object]) -> dict[str, str]:
+    with CONFIG_LOCK:
+        return _save_runtime_config(payload)
+
+
+def _save_runtime_config(payload):
     if not isinstance(payload, dict):
         raise ValueError("配置必须是 JSON 对象")
-    current = load_env_file()
+    current = get_runtime_config()
     for key in CONFIG_FIELDS:
         if key not in payload:
             continue

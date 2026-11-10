@@ -42,14 +42,14 @@ def main():
             task_type = int(args[3]) if len(args) >= 4 else 3
             grade = int(args[4]) if len(args) >= 5 else int(config.get("STUDY_GRADE", "2") or 2)
             with c.task_scope("study", task_id=task_id, course_id=course_id, list_id=list_id, task_type=task_type, grade=grade):
-                bank = prepare_default_store()
+                bank = prepare_default_store(full=os.environ.get('CIDAREN_WEB_TASK') != '1')
                 with bank.runtime():
                     quiz.run_study_full(c, task_id=task_id, course_id=course_id, list_id=list_id, task_type=task_type, grade=grade, bank=bank)
         else:
             task_id = int(args[0])
             release_id = int(args[1])
             with c.task_scope("class", task_id=task_id, release_id=release_id):
-                bank = prepare_default_store()
+                bank = prepare_default_store(full=os.environ.get('CIDAREN_WEB_TASK') != '1')
                 with bank.runtime():
                     quiz.run_class_task(c, task_id=task_id, release_id=release_id, bank=bank)
     finally:

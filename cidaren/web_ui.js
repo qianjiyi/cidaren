@@ -820,20 +820,44 @@ function cancelCapture() {
   return mutateCapture("/api/auth/capture/cancel", "取消");
 }
 
+const SECRET_KEYS = ["USERTOKEN", "ABC", "AUTH_V", "USER_AGENT", "LLM_KEY", "VOCABGO_PROXY_URL", "LLM_PROXY_URL"];
+let configVersion = null;
+
+SECRET_KEYS.forEach(key => {
+  const input = document.getElementById(key);
+  const label = document.createElement("label");
+  const clear = document.createElement("input");
+  clear.type = "checkbox";
+  clear.id = `clear-${key}`;
+  clear.style.width = "auto";
+  label.append(clear, document.createTextNode(" 清除已保存值"));
+  input.parentElement.append(label);
+});
+
+function applyConfig(data) {
+  configVersion = data.config_version;
+  CONFIG_KEYS.forEach(key => {
+    const element = document.getElementById(key);
+    if (!element) return;
+    element.value = data.config[key] || "";
+    if (SECRET_KEYS.includes(key)) {
+      element.placeholder = data.secret_status[key] ? "已设置，留空保留；输入新值可替换" : "尚未设置";
+      document.getElementById(`clear-${key}`).checked = false;
+    }
+  });
+  updateProxyFields();
+}
+
 async function loadConfig() {
   const epoch = ++configEpoch;
   try {
     const data = await requestJson("/api/config");
     if (epoch !== configEpoch) return;
     if (!data.ok) throw new Error(data.error || "读取配置失败");
-    CONFIG_KEYS.forEach(key => {
-      const element = document.getElementById(key);
-      if (element) element.value = data.config[key] || "";
-    });
-    updateProxyFields();
+    applyConfig(data);
     document.getElementById("env-path").textContent = `📄 ${data.env_file}`;
     renderConfigStatus(data.missing_auth || []);
-    return updateTaskConfig(data.config);
+    return updateTaskConfig(data);
   } catch (error) {
     if (epoch !== configEpoch) return;
     const pill = document.getElementById("config-pill");
@@ -843,18 +867,13 @@ async function loadConfig() {
   }
 }
 
-function updateTaskConfig(config) {
-  const keys = ["USERTOKEN", "ABC", "AUTH_V", "USER_AGENT", "COURSE_ID", "STUDY_GRADE", "VOCABGO_PROXY_MODE", "VOCABGO_PROXY_URL"];
-  const next = Object.fromEntries(keys.map(key => [key, String(config[key] || "")]));
+function updateTaskConfig(data) {
+  const next = data.task_version;
   const previous = lastTaskConfig;
   lastTaskConfig = next;
   if (!previous) return false;
-  const accountChanged = keys.slice(0, 4).some(key => next[key] !== previous[key]);
-  const studyChanged = next.COURSE_ID !== previous.COURSE_ID || next.STUDY_GRADE !== previous.STUDY_GRADE;
-  const routeChanged = keys.slice(6).some(key => next[key] !== previous[key]);
-  if (!accountChanged && !studyChanged && !routeChanged) return false;
-  if (accountChanged) remoteTasks.clear();
-  else if (studyChanged) remoteTasks.forEach((task, key) => { if (task.source === "study") remoteTasks.delete(key); });
+  if (next === previous) return false;
+  remoteTasks.clear();
   mergeTasks();
   reloadTasksAfterChange();
   return true;
@@ -876,15 +895,22 @@ async function saveConfig(refreshTasks) {
   if (configPending) return;
   configPending = true;
   configEpoch += 1;
-  const payload = {};
-  CONFIG_KEYS.forEach(key => { const element = document.getElementById(key); payload[key] = element ? element.value : ""; });
+  const payload = {config_version: configVersion, clear_secrets: []};
+  CONFIG_KEYS.forEach(key => {
+    const element = document.getElementById(key);
+    if (SECRET_KEYS.includes(key)) {
+      if (document.getElementById(`clear-${key}`).checked) payload.clear_secrets.push(key);
+      else if (element.value.trim()) payload[key] = element.value;
+    } else payload[key] = element ? element.value : "";
+  });
   try {
     const data = await postJson("/api/config", payload);
     if (!data.ok) throw new Error(data.error || "未知错误");
+    applyConfig(data);
     renderConfigStatus(data.missing_auth || []);
     document.getElementById("env-path").textContent = `✅ 已保存到 ${data.env_file}`;
     // Only task configuration changes invalidate account/course requests; LLM-only saves do not fetch upstream.
-    const changed = updateTaskConfig(data.config || payload);
+    const changed = updateTaskConfig(data);
     if (refreshTasks && !changed) reloadTasksAfterChange();
   } catch (error) {
     alert("保存失败：" + error.message);
