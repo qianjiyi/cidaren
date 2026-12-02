@@ -4,29 +4,21 @@
 
 ## 下载与安装
 
-1. 安装 [Git for Windows](https://git-scm.com/downloads/win)、[Miniconda](https://www.anaconda.com/docs/getting-started/miniconda/install) 和电脑版微信。
-2. 点击仓库右上角 **Fork**，复制到自己的 GitHub 账号。首次初始化需要向自己的仓库写入备份，请使用 Git 克隆。
-3. 在 PowerShell 中运行，将 `你的GitHub用户名` 换成自己的用户名：
-
-```powershell
-git clone https://github.com/你的GitHub用户名/cidaren.git
-cd cidaren
-.\安装依赖.bat
-```
+1. 准备好 Miniconda 或 Anaconda，并安装电脑版微信。[Miniconda 安装说明](https://www.anaconda.com/docs/getting-started/miniconda/install)
+2. 将项目压缩包完整解压到可写的文件夹。
+3. 双击文件夹里的 **安装依赖.bat**，等待安装完成。
 
 ## 首次启动
 
-在项目目录的 PowerShell 中运行，将用户名和邮箱换成自己的 GitHub 信息，并按登录提示完成授权：
+双击 **点我启动.bat**。首次启动会把自带的 `cidaren/bank.json` 原样备份到 `data/local_backups/`，核对 SHA-256 后再导入 `data/lexicon.sqlite3`。以后启动会直接使用已有词库。也可以在网页和任务关闭时运行 `.\词库管理.bat migrate` 提前完成迁移。
 
-```powershell
-git config --local user.name "你的GitHub用户名"
-git config --local user.email "你的GitHub邮箱"
-git credential-manager github login
-.\词库管理.bat migrate
-.\点我启动.bat
-```
+浏览器会自动打开。运行期间保持启动窗口打开。[打开本机控制台](http://127.0.0.1:5001)
 
-以后直接双击 **点我启动.bat**。浏览器会自动打开，也可访问 [http://127.0.0.1:5001](http://127.0.0.1:5001)。运行期间保持启动窗口打开。
+如需回到初始词库，先关闭网页服务和任务，再运行 `.\词库管理.bat restore "迁移备份的完整路径"`，使用 `before-migration-<SHA256>.json` 的实际路径。覆盖已有词库前，程序会把当前数据库另存到它旁边的 `local_backups/` 目录。
+
+### 可选的 Git 备份
+
+需要跨设备保存源码和词库时，在配置了可写 `origin` 的 Git 仓库中运行 `.\词库管理.bat backup`，快照会推送到 `backups` 分支。手动入库、清理缓存和使用其他备份覆盖已有词库也会先执行 Git 备份。
 
 ## 使用
 

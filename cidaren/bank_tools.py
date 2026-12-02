@@ -34,7 +34,7 @@ def parser():
     p = argparse.ArgumentParser(description='词库迁移、预览、手动入库、清理和备份恢复')
     p.add_argument('--db', type=Path, help='默认使用项目 data/lexicon.sqlite3')
     commands = p.add_subparsers(dest='command')
-    migrate = commands.add_parser('migrate', help='停止网页和任务后迁移旧 bank.json')
+    migrate = commands.add_parser('migrate', help='停止网页和任务后，在本地备份并迁移旧 bank.json')
     migrate.add_argument('--source', type=Path, default=LEGACY_FILE)
     commands.add_parser('status', help='统计正式库、缓存和历史数据')
     commands.add_parser('optimize', help='校验词库并为旧数据库补齐查询索引')
@@ -56,7 +56,7 @@ def parser():
     clear.add_argument('--yes', action='store_true', help='明确确认清理，跳过交互输入')
     export = commands.add_parser('export', help='指定路径导出版本JSON；不指定路径则执行 Git 备份')
     export.add_argument('output', type=Path, nargs='?')
-    restore = commands.add_parser('restore', help='停止网页和任务后从 git:提交/分支、SQLite或版本JSON恢复')
+    restore = commands.add_parser('restore', help='停止网页和任务后从迁移备份、SQLite、版本 JSON 或 git:提交/分支恢复')
     restore.add_argument('backup')
     restore.add_argument('--yes', action='store_true', help='明确确认恢复，跳过交互输入')
     return p

@@ -692,19 +692,22 @@ class BankStore:
                         [(k, a, record_id) for k, a in pairs])
 
     def migrate(self, source=LEGACY_FILE):
+        return {**self._ensure_migrated(source), **self.status()}
+
+    def _ensure_migrated(self, source):
         # A completed migration never reimports a stale JSON file.
         if self.path.exists():
             with self.connection() as con:
                 if con.execute("SELECT value FROM metadata WHERE key='migration' ").fetchone():
                     self.ensure_indexes()
-                    return {"already_migrated": True, **self.status()}
+                    return {"already_migrated": True}
         with self.operation(), self.maintenance(check_old_server=True):
             # Recheck under the maintenance lock, including after a failed import.
             if self.path.exists():
                 with self.connection() as con:
                     if con.execute("SELECT 1 FROM metadata WHERE key='migration'").fetchone():
                         self.ensure_indexes()
-                        return {'already_migrated': True, **self.status()}
+                        return {'already_migrated': True}
             try:
                 raw = Path(source).read_bytes()
             except OSError as exc:
@@ -716,13 +719,24 @@ class BankStore:
             if not isinstance(bank, dict) or any(not isinstance(v, dict) or 'ans' not in v for v in bank.values()):
                 raise BankError("原题库记录格式不合法，迁移已取消")
             digest = hashlib.sha256(raw).hexdigest()
-            from .git_backups import LEGACY
-            backup = self._backend().publish({LEGACY:raw}, label='before-migration')
+            backup = self._save_migration_source(raw, digest)
             self._import_legacy(raw, bank, digest)
-            return {"already_migrated": False, "backup": backup, **self.status()}
+            return {"already_migrated": False, "backup": backup}
+
+    def _save_migration_source(self, raw, digest):
+        target = self.path.parent / 'local_backups' / f'before-migration-{digest}.json'
+        try:
+            with _atomic_output(target, 'wb') as stream:
+                stream.write(raw)
+            with target.open('rb') as saved:
+                if hashlib.file_digest(saved, 'sha256').hexdigest() != digest:
+                    raise BankError(f'本地词库备份校验失败，迁移已取消。备份位置为 {target}')
+        except OSError as exc:
+            raise BankError(f'无法保存或读取迁移前的本地备份 {target}（{exc}）') from exc
+        return {'reference': str(target), 'sha256': digest, 'label': 'before-migration'}
 
     def _import_legacy(self, raw, bank=None, digest=None):
-        """Import already backed-up input, also used for a legacy Git restore."""
+        """Import the original bytes after backup or when restoring a legacy snapshot."""
         if bank is None:
             try:
                 bank = json.loads(raw)
@@ -890,11 +904,11 @@ class BankStore:
         self._index(con, target_id)
         return target_id
 
-    def _local_snapshot(self, locked_connection):
+    def _local_snapshot(self, locked_connection, *, label='before-auto-promote'):
         """A separate reader can copy the state held by BEGIN IMMEDIATE."""
         folder = self.path.parent / 'local_backups'
         folder.mkdir(parents=True, exist_ok=True)
-        target = folder / f'before-auto-promote-{uuid.uuid4().hex}.sqlite3'
+        target = folder / f'{label}-{uuid.uuid4().hex}.sqlite3'
         try:
             with closing(sqlite3.connect(self.path.as_uri() + '?mode=ro', uri=True)) as source:
                 with closing(sqlite3.connect(target)) as dest:
@@ -903,7 +917,7 @@ class BankStore:
             backup.validate()
             with backup.connection() as con:
                 if self._fingerprint(self._data(con)) != self._fingerprint(self._data(locked_connection)):
-                    raise BankError('本地快照与待处理词库不一致，补入已取消')
+                    raise BankError('本地快照与当前词库不一致，本次操作已取消')
         except BaseException:
             target.unlink(missing_ok=True)
             raise
@@ -1160,6 +1174,7 @@ class BankStore:
         with self.operation(), self.maintenance(check_old_server=True):
             with tempfile.TemporaryDirectory(prefix='.restore-', dir=self.path.parent) as folder:
                 legacy = False
+                migration_digest = None
                 if reference.startswith('git:'):
                     downloaded = self._backend().download(reference, folder)
                     source_path, legacy = downloaded['path'], downloaded['kind'] == 'legacy'
@@ -1170,11 +1185,17 @@ class BankStore:
                         raise BankError('不能用当前数据库恢复自身')
                     if not source_path.is_file():
                         raise BankError('恢复文件不存在')
-                # Fully validate the candidate before uploading the current
-                # state or replacing it. Temporary files are always removed.
+                    match = re.fullmatch(r'before-migration-([0-9a-f]{64})\.json', source_path.name)
+                    if match:
+                        legacy = True
+                        migration_digest = match[1]
+                # Validate the candidate before backing up or replacing the current database.
                 temp = Path(folder) / 'candidate.sqlite3'
                 if legacy:
-                    BankStore(temp)._import_legacy(source_path.read_bytes())
+                    raw = source_path.read_bytes()
+                    if migration_digest and hashlib.sha256(raw).hexdigest() != migration_digest:
+                        raise BankError('迁移前的本地备份校验失败，恢复已取消')
+                    BankStore(temp)._import_legacy(raw, digest=migration_digest)
                 elif source_path.read_bytes()[:16] == b'SQLite format 3\0':
                     source = BankStore(source_path)
                     source.validate()
@@ -1188,10 +1209,15 @@ class BankStore:
                     self._restore_json(source_path, temp)
                 BankStore(temp).validate()
                 BankStore(temp).ensure_indexes()
-                previous = self.backup('before-restore') if self.path.exists() else None
-                if previous:
-                    with self.transaction() as con:
-                        self._check_backed_up(con, previous)
+                previous = None
+                if self.path.exists():
+                    if migration_digest:
+                        with self.transaction() as con:
+                            previous = {'reference': self._local_snapshot(con, label='before-restore')}
+                    else:
+                        previous = self.backup('before-restore')
+                        with self.transaction() as con:
+                            self._check_backed_up(con, previous)
                 os.replace(temp, self.path)
                 return {'restored':reference, 'previous_backup':previous}
 
@@ -1230,17 +1256,23 @@ class BankStore:
             raise BankError(f'恢复文件损坏或格式不兼容: {exc}') from exc
 
 
-def _atomic_json(path, data):
+@contextmanager
+def _atomic_output(path, mode, *, encoding=None):
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd, temp = tempfile.mkstemp(prefix='.'+path.name,suffix='.tmp',dir=path.parent)
+    fd, temp = tempfile.mkstemp(prefix='.' + path.name, suffix='.tmp', dir=path.parent)
     try:
-        with os.fdopen(fd,'w',encoding='utf-8') as stream:
-            json.dump(data,stream,ensure_ascii=False,indent=2)
+        with os.fdopen(fd, mode, encoding=encoding) as stream:
+            yield stream
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(temp,path)
+        os.replace(temp, path)
     finally:
         Path(temp).unlink(missing_ok=True)
+
+
+def _atomic_json(path, data):
+    with _atomic_output(path, 'w', encoding='utf-8') as stream:
+        json.dump(data, stream, ensure_ascii=False, indent=2)
 
 
 def default_store():
@@ -1252,10 +1284,8 @@ def default_store():
 def prepare_default_store(*, full=True):
     store = BankStore()
     if full or not store.path.exists():
-        store.migrate()
+        store._ensure_migrated(LEGACY_FILE)
         store.validate()
-        # Add only indexes to databases created by earlier versions.
-        store.ensure_indexes()
     else:
         store.check_ready()
     return store
