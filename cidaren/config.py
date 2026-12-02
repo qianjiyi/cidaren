@@ -11,6 +11,13 @@ import threading
 from pathlib import Path
 from urllib.parse import urlsplit
 
+import certifi
+
+if __package__:
+    from .local_files import retry_file_access
+else:
+    from local_files import retry_file_access
+
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 
@@ -150,10 +157,12 @@ def _format_env_value(value: str) -> str:
 
 
 def load_env_file() -> dict[str, str]:
-    if not ENV_FILE.exists():
+    try:
+        raw = retry_file_access(lambda: ENV_FILE.read_text(encoding="utf-8"))
+    except FileNotFoundError:
         return {}
     data: dict[str, str] = {}
-    for raw_line in ENV_FILE.read_text(encoding="utf-8").splitlines():
+    for raw_line in raw.splitlines():
         line = raw_line.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
@@ -167,6 +176,10 @@ def load_env_file() -> dict[str, str]:
 
 def get_runtime_config() -> dict[str, str]:
     with CONFIG_LOCK:
+        # The web runner inherits all fields as one launch snapshot. This also
+        # applies to its suggestion thread while another process saves config.
+        if os.environ.get('CIDAREN_WEB_TASK') == '1' and all(key in os.environ for key in CONFIG_FIELDS):
+            return {key: os.environ[key] for key in CONFIG_FIELDS}
         config = dict(DEFAULT_CONFIG)
         config.update(load_env_file())
         for key in CONFIG_FIELDS:
@@ -246,7 +259,9 @@ def _save_runtime_config(payload):
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as stream:
             stream.write("\n".join(lines))
-        os.replace(tmp_name, ENV_FILE)
+            stream.flush()
+            os.fsync(stream.fileno())
+        retry_file_access(lambda: os.replace(tmp_name, ENV_FILE))
     finally:
         try:
             os.unlink(tmp_name)
@@ -262,6 +277,13 @@ def get_missing_auth_fields(config: dict[str, str] | None = None) -> list[str]:
     return [key for key in REQUIRED_AUTH_FIELDS if not (cfg.get(key) or "").strip()]
 
 
+def set_ca_defaults(env):
+    bundle = env.get('REQUESTS_CA_BUNDLE') or env.get('SSL_CERT_FILE') or certifi.where()
+    for key in ('REQUESTS_CA_BUNDLE', 'SSL_CERT_FILE'):
+        if not env.get(key):
+            env[key] = bundle
+
+
 def build_subprocess_env(config: dict[str, str] | None = None) -> dict[str, str]:
     cfg = config or get_runtime_config()
     env = os.environ.copy()
@@ -269,12 +291,7 @@ def build_subprocess_env(config: dict[str, str] | None = None) -> dict[str, str]
         env[key] = cfg.get(key, DEFAULT_CONFIG.get(key, ""))
     env["PYTHONUTF8"] = "1"
     env["PYTHONIOENCODING"] = "utf-8"
-    try:
-        import certifi
-        env["SSL_CERT_FILE"] = certifi.where()
-        env["REQUESTS_CA_BUNDLE"] = certifi.where()
-    except Exception:
-        pass
+    set_ca_defaults(env)
     return env
 
 

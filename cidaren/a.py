@@ -9,7 +9,7 @@ from pathlib import Path
 
 try:
     from .config import get_missing_auth_fields, get_runtime_config
-    from .bank_store import BankError, default_store, prepare_default_store, encode_answer, tag_for_option, norm
+    from .bank_store import BankError, default_store, prepare_default_store, encode_answer, tag_for_option, norm, verification_learning
     from .task_categories import classify_task, is_unstarted_class_test
     from .task_lists import read_class_tasks
     from .task_safety import SafetyError, SafetyPaused, SafetyStore, account_key
@@ -17,7 +17,7 @@ try:
     from .rule_observer import record_observation
 except ImportError:  # pragma: no cover
     from config import get_missing_auth_fields, get_runtime_config
-    from bank_store import BankError, default_store, prepare_default_store, encode_answer, tag_for_option, norm
+    from bank_store import BankError, default_store, prepare_default_store, encode_answer, tag_for_option, norm, verification_learning
     from task_categories import classify_task, is_unstarted_class_test
     from task_lists import read_class_tasks
     from task_safety import SafetyError, SafetyPaused, SafetyStore, account_key
@@ -164,7 +164,9 @@ def _selection_map(words, course_id=None, list_id=None):
 
 
 def _chat_completions_url(llm_url: str) -> str:
-    base = llm_url.rstrip("/")
+    base = llm_url.strip().rstrip("/")
+    if base.endswith("/chat/completions"):
+        return base
     if base.endswith("/v1"):
         return f"{base}/chat/completions"
     return f"{base}/v1/chat/completions"
@@ -284,9 +286,6 @@ def _llm_answer(topic, word_defs, *, deadline=None):
             attempts=1 if deadline is not None else 2, read_timeout=45,
             deadline=deadline if deadline is not None else time.monotonic() + 90,
         )
-        if "choices" not in rj or not rj["choices"]:
-            print("    LLM error: 响应缺少有效 choices")
-            return None
         if deadline is not None and time.monotonic() >= deadline:
             return None
         ans_text = rj["choices"][0]["message"]["content"].strip()
@@ -1058,31 +1057,31 @@ def _verify_question(client, topic, task_kind, bank, word_defs):
         attempts += 1
         response = client.study_verify(client._current_code, chosen) if task_kind == "study" else client.verify(client._current_code, chosen)
         data = _strict_verification(_verification_data(response))
-        if data["answer_result"] == 1:
-            if chosen not in verified:
-                verified.append(chosen)
-        elif _valid_answer(topic, answer if multiple else chosen):
-            bank.reject(topic, answer if multiple else chosen, detail={"failed_tag": chosen} if multiple else None)
+        correct = data["answer_result"] == 1
+        finished = data["over_status"] == 1
+        if correct and chosen not in verified:
+            verified.append(chosen)
         selected.append(chosen)
         corrections = _corrections(topic, data)
-        for corrected in corrections:
-            _remember(bank, topic, corrected, "服务器纠错", complete=False if multiple else True)
-        if data["over_status"] == 1:
-            if multiple:
-                if (data['answer_result'] != 1 or len(verified) != answer_num
-                        or data.get('clean_status') in {0, 1}):
+        with verification_learning(finished):
+            if not correct and _valid_answer(topic, answer if multiple else chosen):
+                bank.reject(topic, answer if multiple else chosen, detail={"failed_tag": chosen} if multiple else None)
+            for corrected in corrections:
+                _remember(bank, topic, corrected, "服务器纠错", complete=not multiple)
+            if finished and multiple:
+                if not correct or len(verified) != answer_num or data.get('clean_status') in {0, 1}:
                     print('    [词库暂不学习] 多选结束响应尚不能确认完整答案集合')
                 else:
                     _remember(bank, topic, verified, source, "confirmed", complete=True,
                               detail={"fully_verified": True, "verified_tags": verified})
-                display = ",".join(_disp_answer(opts, tag, topic["topic_mode"]) for tag in verified)
-            else:
-                if data["answer_result"] == 1:
-                    _remember(bank, topic, chosen, source, "confirmed")
-                    if observation.get('active'):
-                        record_observation(topic, task_kind, confirmed=chosen)
-                display = _disp_answer(opts, chosen, topic["topic_mode"])
-            return data["answer_result"] == 1, display, source
+            elif finished and correct:
+                _remember(bank, topic, chosen, source, "confirmed")
+                if observation.get('active'):
+                    record_observation(topic, task_kind, confirmed=chosen, timeout=0)
+        if finished:
+            display = (",".join(_disp_answer(opts, tag, topic["topic_mode"]) for tag in verified)
+                       if multiple else _disp_answer(opts, chosen, topic["topic_mode"]))
+            return correct, display, source
         # clean_status=2 preserves the current selection. Other values reset it.
         if multiple:
             corrected_tags = [tag for corrected in corrections for tag in corrected]

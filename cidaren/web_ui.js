@@ -16,6 +16,9 @@ let remoteTasks = new Map();
 let localJobs = new Map();
 let latestJobSeq = -1;
 let latestFullJobSeq = -1;
+let serverInstance = null;
+const retiredInstances = new Set();
+class StaleServerResponse extends Error {}
 let captureActive = false;
 let lastCaptureState = null;
 let captureMutationPending = false;
@@ -63,6 +66,7 @@ function escapeHtml(value) {
 }
 
 async function requestJson(url, options = {}) {
+  const instanceAtSend = serverInstance;
   const controller = new AbortController();
   const abort = () => controller.abort();
   const timeout = setTimeout(abort, ["/api/start", "/api/tasks/recovery/ack"].includes(url) ? 90000 : 10000);
@@ -80,6 +84,21 @@ async function requestJson(url, options = {}) {
       throw new Error(`服务器返回无效内容（HTTP ${response.status}）`);
     }
     if (!data || typeof data !== "object" || Array.isArray(data)) throw new Error("服务器返回无效 JSON 内容");
+    const instance = data.instance_id || response.headers?.get("X-Cidaren-Instance");
+    if (instance) {
+      data.instance_id = instance;
+      if (retiredInstances.has(instance)
+        || (serverInstance !== instanceAtSend && instance !== serverInstance)) throw new StaleServerResponse();
+      const full = response.ok && Array.isArray(data.jobs) && !options.method
+        && (url === "/api/jobs" || url.split("?")[0] === "/api/tasks");
+      // Capture status can release the UI's polling pause after a restart.
+      if (serverInstance && instance !== serverInstance && !full && url !== "/api/auth/capture/status") {
+        scheduleJobs(0);
+        throw new StaleServerResponse();
+      }
+    } else if (serverInstance) {
+      throw new StaleServerResponse();
+    }
     if (!response.ok && !data.error) data.error = `请求失败（HTTP ${response.status}）`;
     return data;
   } catch (error) {
@@ -94,8 +113,10 @@ async function requestJson(url, options = {}) {
 }
 
 function postJson(url, payload) {
+  const headers = {"Content-Type": "application/json"};
+  if (serverInstance) headers["X-Cidaren-Instance"] = serverInstance;
   return requestJson(url, {
-    method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(payload),
+    method: "POST", headers, body: JSON.stringify(payload),
   });
 }
 
@@ -117,7 +138,38 @@ function setTaskControlsDisabled(disabled) {
   });
 }
 
+function acceptSnapshotInstance(data) {
+  const instance = data.instance_id;
+  if (!instance) return serverInstance === null;
+  if (instance === serverInstance) return true;
+  if (retiredInstances.has(instance) || !Array.isArray(data.jobs) || !Number.isSafeInteger(data.seq)) return false;
+  const previous = serverInstance;
+  serverInstance = instance;
+  if (previous !== null || latestJobSeq >= 0) {
+    if (previous !== null) retiredInstances.add(previous);
+    latestJobSeq = latestFullJobSeq = -1;
+    remoteTasks.clear();
+    localJobs.clear();
+    pendingTasks.clear();
+    batchPending = false;
+    sourceViewEpoch++;
+    jobsWarning = sourceActionWarnings.class = sourceActionWarnings.study = "";
+    taskStatus = "控制台已重启，正在读取当前任务";
+    remoteRefreshing = false;
+    closeLogs();
+    if (!Array.isArray(data.tasks)) {
+      taskReloadRequested = true;
+      if (!taskFlight) scheduleTasks(0);
+    }
+    lastTaskConfig = null;
+    configEpoch++;
+    setTimeout(() => loadConfig(true), 0);
+  }
+  return true;
+}
+
 function applyJobs(data, singleJob = null) {
+  if (!acceptSnapshotInstance(data)) return false;
   const seq = Number(data.seq);
   const fullSnapshot = Array.isArray(data.jobs);
   if (!Number.isSafeInteger(seq) || seq < latestJobSeq
@@ -384,6 +436,7 @@ function render(tasks) {
     else if (task.waiting || (task.active && task.loop)) badge += '<span class="badge run">等待下一轮重启</span>';
     else if (task.recovery_required) badge += '<span class="badge fail">本机提交状态需核对</span>';
     else if (task.stopped || task.status === "stopped") badge += '<span class="badge">已停止</span>';
+    else if (task.status === "paused") badge += '<span class="badge">已安全暂停，可查看日志</span>';
     else if (task.status === "failed" || (task.exit_code != null && Number(task.exit_code) !== 0)) badge += `<span class="badge" style="color:#b42318;">失败（退出码 ${escapeHtml(task.exit_code == null ? "未知" : task.exit_code)}）</span>`;
     else if (task.done) badge += `<span class="badge done">${task.exit_code === 0 ? "本机流程已完成" : "本机流程已停止"}</span>`;
     const button = (role, label, className = "", permanent = false, title = "") =>
@@ -447,6 +500,11 @@ function loadTasks(force = false) {
       const data = await requestJson(force ? "/api/tasks?refresh=1" : "/api/tasks", {signal: flight.controller.signal});
       if (flight.epoch !== taskEpoch || captureActive) return;
       if (!data.ok || !Array.isArray(data.tasks)) throw new Error(data.error || "读取任务失败");
+      if (!acceptSnapshotInstance(data)) return;
+      if (Number.isSafeInteger(data.seq) && data.seq < latestJobSeq) {
+        remoteRefreshing = true;
+        return;
+      }
       // Partial upstream failures keep the existing rows and all local jobs visible.
       const next = (data.warnings || []).length ? new Map(remoteTasks) : new Map();
       data.tasks.forEach(task => applyRemoteTask(task, next));
@@ -458,7 +516,7 @@ function loadTasks(force = false) {
         : data.updated_at ? `已更新 ${new Date(data.updated_at).toLocaleTimeString()}` : "尚未取得远端任务";
       if ((data.warnings || []).length) taskStatus += " · " + data.warnings.join(" · ");
     } catch (error) {
-      if (flight.epoch === taskEpoch && !captureActive && error.name !== "AbortError") taskStatus = "❌ 任务刷新失败，已保留现有任务：" + error.message;
+      if (flight.epoch === taskEpoch && !captureActive && error.name !== "AbortError" && !(error instanceof StaleServerResponse)) taskStatus = "❌ 任务刷新失败，已保留现有任务：" + error.message;
     } finally {
       if (taskFlight === flight) taskFlight = null;
       setTaskControlsDisabled(captureActive);
@@ -485,7 +543,7 @@ function refreshJobs() {
       else render(currentTasks); // Time-based eligibility can change without a job event.
       jobsWarning = "";
     } catch (error) {
-      if (flight.epoch === taskEpoch && !captureActive && error.name !== "AbortError") jobsWarning = "❌ 运行状态读取失败，正在重试：" + error.message;
+      if (flight.epoch === taskEpoch && !captureActive && error.name !== "AbortError" && !(error instanceof StaleServerResponse)) jobsWarning = "❌ 运行状态读取失败，正在重试：" + error.message;
     } finally {
       if (jobsFlight === flight) jobsFlight = null;
       renderTaskStatus();
@@ -506,6 +564,7 @@ function resolveTask(key) {
 }
 
 async function startTask(key, loop) {
+  const instance = serverInstance;
   const selected = resolveTask(key);
   if (captureActive || batchPending || pendingTasks.has(key) || !taskIsInCurrentSource(selected) || !taskCanStart(selected) || (loop && !taskCanLoop(selected)) || isActive(selected)) return;
   const task = {...selected};
@@ -516,16 +575,18 @@ async function startTask(key, loop) {
   mergeTasks();
   try {
     const data = await postJson("/api/start", taskPayload(task, loop));
-    if (data.task) applyRemoteTask(data.task, remoteTasks, key);
+    if (instance !== serverInstance) return;
+    if (data.task && data.seq >= latestJobSeq) applyRemoteTask(data.task, remoteTasks, key);
     applyJobs(data, data.job);
     mergeTasks();
     if (!data.ok) throw new Error(data.error || "未知错误");
     if (viewEpoch === sourceViewEpoch && taskIsInCurrentSource(task) && !captureActive) showLogs(task, loop);
   } catch (error) {
+    if (error instanceof StaleServerResponse || instance !== serverInstance) return;
     sourceActionWarnings[source] = "❌ 启动失败：" + error.message;
     if (viewEpoch === sourceViewEpoch && taskIsInCurrentSource(task)) alert(sourceActionWarnings[source]);
   } finally {
-    pendingTasks.delete(key);
+    if (instance === serverInstance) pendingTasks.delete(key);
     mergeTasks();
     renderTaskStatus();
     if (!captureActive) refreshJobs();
@@ -533,6 +594,7 @@ async function startTask(key, loop) {
 }
 
 async function stopTask(key) {
+  const instance = serverInstance;
   const selected = resolveTask(key);
   if (captureActive || pendingTasks.has(key) || !taskIsInCurrentSource(selected) || !isActive(selected) || selected.status === "stopping") return;
   const task = {...selected};
@@ -544,13 +606,15 @@ async function stopTask(key) {
   mergeTasks();
   try {
     const data = await postJson("/api/stop", taskPayload(task, false));
+    if (instance !== serverInstance) return;
     applyJobs(data, data.job);
     if (!data.ok) throw new Error(data.error || "未知错误");
   } catch (error) {
+    if (error instanceof StaleServerResponse || instance !== serverInstance) return;
     sourceActionWarnings[source] = "❌ 停止失败：" + error.message;
     if (viewEpoch === sourceViewEpoch && taskIsInCurrentSource(task)) alert(sourceActionWarnings[source]);
   } finally {
-    pendingTasks.delete(key);
+    if (instance === serverInstance) pendingTasks.delete(key);
     mergeTasks();
     renderTaskStatus();
     if (!captureActive) refreshJobs();
@@ -558,6 +622,7 @@ async function stopTask(key) {
 }
 
 async function recoverTask(key) {
+  const instance = serverInstance;
   const selected = resolveTask(key);
   if (captureActive || batchPending || pendingTasks.has(key) || !taskIsInCurrentSource(selected) || isActive(selected)
     || selected.account_current === false || !selected.recovery_required || !selected.recovery_id) return;
@@ -570,17 +635,19 @@ async function recoverTask(key) {
   mergeTasks();
   try {
     const data = await postJson("/api/tasks/recovery/ack", {...taskPayload(task, false), recovery_id: task.recovery_id, confirmed: true});
-    if (data.task) applyRemoteTask(data.task, remoteTasks, key);
+    if (instance !== serverInstance) return;
+    if (data.task && data.seq >= latestJobSeq) applyRemoteTask(data.task, remoteTasks, key);
     applyJobs(data);
     if (!data.ok) throw new Error(data.error || "重新同步失败，暂停保留");
     sourceActionWarnings[source] = "已重新同步；如需继续，请手动启动任务。";
     taskReloadRequested = true;
     if (!taskFlight) scheduleTasks(0);
   } catch (error) {
+    if (error instanceof StaleServerResponse || instance !== serverInstance) return;
     sourceActionWarnings[source] = "❌ 重新同步失败：" + error.message;
     if (viewEpoch === sourceViewEpoch && taskIsInCurrentSource(task)) alert(sourceActionWarnings[source]);
   } finally {
-    pendingTasks.delete(key);
+    if (instance === serverInstance) pendingTasks.delete(key);
     mergeTasks();
     renderTaskStatus();
     if (!captureActive) refreshJobs();
@@ -588,6 +655,7 @@ async function recoverTask(key) {
 }
 
 async function startAllClassLoop() {
+  const instance = serverInstance;
   if (selectedTaskSource !== "class" || captureActive || batchPending || pendingTasks.size) return;
   const eligibleCount = currentTasks.filter(task => (task.source || "class") === "class" && Number(task.task_type) === 1 && taskCanLoop(task) && !isActive(task)).length;
   if (!eligibleCount) { alert("当前没有已确认可循环的班级学习任务。请先刷新任务并查看分类原因。"); return; }
@@ -598,16 +666,18 @@ async function startAllClassLoop() {
   setTaskControlsDisabled(captureActive);
   try {
     const data = await postJson("/api/start_all", {});
+    if (instance !== serverInstance) return;
     applyJobs(data);
     mergeTasks();
     if (!data.ok) throw new Error(data.error || "未知错误");
     sourceActionWarnings.class = `已加入 ${data.accepted ?? data.started} 个任务，最多 ${data.max_concurrent_tasks || 4} 个同时执行，其余排队；跳过 ${data.skipped} 个`;
     if (viewEpoch === sourceViewEpoch && selectedTaskSource === "class") alert(sourceActionWarnings.class);
   } catch (error) {
+    if (error instanceof StaleServerResponse || instance !== serverInstance) return;
     sourceActionWarnings.class = "❌ 批量启动失败：" + error.message;
     if (viewEpoch === sourceViewEpoch && selectedTaskSource === "class") alert(sourceActionWarnings.class);
   } finally {
-    batchPending = false;
+    if (instance === serverInstance) batchPending = false;
     setTaskControlsDisabled(captureActive);
     renderTaskStatus();
     if (!captureActive) refreshJobs();
@@ -650,6 +720,8 @@ function closeLogs() {
   logTimer = null;
   if (logFlight) logFlight.controller.abort();
   document.getElementById("modal").classList.remove("show");
+  document.getElementById("modal-logs").textContent = "";
+  document.getElementById("modal-status").textContent = "";
 }
 
 function refreshLogs() {
@@ -702,7 +774,7 @@ function refreshLogs() {
         pollAgain = !local || !local.done || isActive(local);
       }
     } catch (error) {
-      if (flight.epoch === logEpoch && activeLogTask && !captureActive && error.name !== "AbortError") {
+      if (flight.epoch === logEpoch && activeLogTask && !captureActive && error.name !== "AbortError" && !(error instanceof StaleServerResponse)) {
         const status = document.getElementById("modal-status");
         if (status) status.textContent = "❌ 日志读取失败，正在重试：" + error.message;
         else document.getElementById("modal-logs").textContent = "❌ 日志读取失败，正在重试：" + error.message;
@@ -732,7 +804,7 @@ function renderCaptureStatus(capture) {
   const pill = document.getElementById("capture-pill");
   pill.className = "status-box" + (state === "succeeded" ? " ok" : ["failed", "cancelled", "timed_out"].includes(state) ? " warn" : "");
   pill.textContent = ({idle: "等待获取", starting: "正在启动", waiting: "等待微信请求", validating: "正在验证",
-    cancelling: "正在取消", succeeded: "获取成功", failed: "获取失败", cancelled: "已取消", timed_out: "已超时"})[state] || state;
+    cancelling: "正在取消", restoring: "正在恢复系统代理并清理", succeeded: "获取成功", failed: "获取失败", cancelled: "已取消", timed_out: "已超时"})[state] || state;
   document.getElementById("capture-message").textContent = capture.message || "";
   document.getElementById("capture-start").disabled = captureActive || captureMutationPending;
   document.getElementById("capture-cancel").disabled = !capture.can_cancel || captureMutationPending;
@@ -770,7 +842,7 @@ function refreshCaptureStatus() {
         if (!changed) reloadTasksAfterChange();
       }
     } catch (error) {
-      if (flight.epoch === captureEpoch && error.name !== "AbortError") {
+      if (flight.epoch === captureEpoch && error.name !== "AbortError" && !(error instanceof StaleServerResponse)) {
         const pill = document.getElementById("capture-pill");
         pill.className = "status-box warn";
         pill.textContent = "状态读取失败";
@@ -805,7 +877,7 @@ async function mutateCapture(url, action) {
     if (!data.ok) throw new Error(data.error || data.message || "未知错误");
   } catch (error) {
     captureMutationPending = false;
-    alert(`获取${action}失败：${error.message}`);
+    if (!(error instanceof StaleServerResponse)) alert(`获取${action}失败：${error.message}`);
   } finally {
     scheduleCapture();
   }
@@ -834,32 +906,36 @@ SECRET_KEYS.forEach(key => {
   input.parentElement.append(label);
 });
 
-function applyConfig(data) {
+function applyConfig(data, preserveDraft = false) {
   configVersion = data.config_version;
   CONFIG_KEYS.forEach(key => {
     const element = document.getElementById(key);
     if (!element) return;
-    element.value = data.config[key] || "";
+    const saved = data.config[key] || "";
+    if (!preserveDraft || element.dataset.savedValue === undefined || element.value === element.dataset.savedValue) {
+      element.value = saved;
+    }
+    element.dataset.savedValue = saved;
     if (SECRET_KEYS.includes(key)) {
       element.placeholder = data.secret_status[key] ? "已设置，留空保留；输入新值可替换" : "尚未设置";
-      document.getElementById(`clear-${key}`).checked = false;
+      if (!preserveDraft) document.getElementById(`clear-${key}`).checked = false;
     }
   });
   updateProxyFields();
 }
 
-async function loadConfig() {
+async function loadConfig(preserveDraft = false) {
   const epoch = ++configEpoch;
   try {
     const data = await requestJson("/api/config");
     if (epoch !== configEpoch) return;
     if (!data.ok) throw new Error(data.error || "读取配置失败");
-    applyConfig(data);
+    applyConfig(data, preserveDraft);
     document.getElementById("env-path").textContent = `📄 ${data.env_file}`;
     renderConfigStatus(data.missing_auth || []);
     return updateTaskConfig(data);
   } catch (error) {
-    if (epoch !== configEpoch) return;
+    if (epoch !== configEpoch || error instanceof StaleServerResponse) return;
     const pill = document.getElementById("config-pill");
     pill.className = "status-box warn";
     pill.textContent = "配置读取失败";
@@ -913,7 +989,7 @@ async function saveConfig(refreshTasks) {
     const changed = updateTaskConfig(data);
     if (refreshTasks && !changed) reloadTasksAfterChange();
   } catch (error) {
-    alert("保存失败：" + error.message);
+    if (!(error instanceof StaleServerResponse)) alert("保存失败：" + error.message);
   } finally {
     configPending = false;
   }

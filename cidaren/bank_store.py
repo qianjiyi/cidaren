@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from collections import Counter
 from contextlib import closing, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
@@ -33,6 +34,35 @@ KNOWN_MODES = {0, 11, 15, 17, 21, 22, 31, 32, 41, 51, 52}
 
 class BankError(RuntimeError):
     pass
+
+
+_learning_deadline = ContextVar('finished_question_learning_deadline', default=None)
+
+
+@contextmanager
+def verification_learning(finished):
+    """Only optional local learning after a confirmed end may yield to a busy database."""
+    if not finished:
+        yield
+        return
+    token = _learning_deadline.set(time.monotonic() + .300)
+    try:
+        yield
+    except BankError as exc:
+        cause = exc.__cause__
+        code = getattr(cause, 'sqlite_errorcode', None)
+        if not isinstance(cause, sqlite3.OperationalError) or code is None or (code & 0xff) not in {
+                sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}:
+            raise
+        print('[词库漏记] 本题已判定结束，词库正被占用，已跳过剩余学习记录，继续保存进度')
+    finally:
+        _learning_deadline.reset(token)
+
+
+def _remaining_busy_timeout(con, deadline):
+    if deadline is not None:
+        milliseconds = max(0, int((deadline - time.monotonic()) * 1000))
+        con.execute(f'PRAGMA busy_timeout={milliseconds}')
 
 
 def now():
@@ -565,10 +595,11 @@ class BankStore:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         con = None
         try:
-            con = sqlite3.connect(self.path, timeout=10)
+            deadline = _learning_deadline.get()
+            timeout = 10 if deadline is None else max(0, deadline - time.monotonic())
+            con = sqlite3.connect(self.path, timeout=timeout)
             con.row_factory = sqlite3.Row
             con.execute("PRAGMA foreign_keys=ON")
-            con.execute("PRAGMA busy_timeout=10000")
         except sqlite3.Error as exc:
             if con is not None:
                 con.close()
@@ -585,9 +616,12 @@ class BankStore:
     @contextmanager
     def transaction(self):
         with self.connection() as con:
+            deadline = _learning_deadline.get()
+            _remaining_busy_timeout(con, deadline)
             con.execute("BEGIN IMMEDIATE")
             try:
                 yield con
+                _remaining_busy_timeout(con, deadline)
                 con.commit()
             except BaseException:
                 con.rollback()

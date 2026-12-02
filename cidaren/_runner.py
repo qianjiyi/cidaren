@@ -33,6 +33,7 @@ def main():
         config["AUTH_V"],
         ua=config.get("USER_AGENT", ""),
         expected_account_key=os.environ.get("CIDAREN_TASK_ACCOUNT_KEY") or None,
+        config=config,
     )
     try:
         if task_kind == "study":

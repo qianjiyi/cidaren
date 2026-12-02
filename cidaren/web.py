@@ -6,8 +6,9 @@
 - 支持在前端编辑 token / LLM 配置并同步写入 .env
 """
 import os, sys, subprocess, threading, time, signal, socket, webbrowser
-import hashlib, json
+import hashlib, json, uuid
 from collections import deque
+from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import urlparse
 from flask import Flask, jsonify, request, Response
@@ -23,6 +24,7 @@ if __package__ in (None, ""):
         save_runtime_config,
         save_web_config,
         public_config,
+        set_ca_defaults,
     )
     from token_capture import CaptureManager, is_loopback_request
     from bank_store import BankError, prepare_default_store
@@ -40,6 +42,7 @@ else:
         save_runtime_config,
         save_web_config,
         public_config,
+        set_ca_defaults,
     )
     from .token_capture import CaptureManager, is_loopback_request
     from .bank_store import BankError, prepare_default_store
@@ -82,12 +85,16 @@ def protect_local_console():
             return jsonify(ok=False, error='写入请求需要同源 Origin'), 403
         if not request.is_json or not isinstance(request.get_json(silent=True), dict):
             return jsonify(ok=False, error='请求需要 JSON 对象'), 415
+        instance = request.headers.get('X-Cidaren-Instance')
+        if instance and instance != SERVER_INSTANCE:
+            return jsonify(ok=False, error='控制台已重启，请等待刷新后重新选择操作'), 409
 
 
 @app.after_request
 def private_api_response(response):
     if request.path.startswith('/api/'):
         response.headers['Cache-Control'] = 'no-store'
+        response.headers['X-Cidaren-Instance'] = SERVER_INSTANCE
     response.headers['X-Content-Type-Options'] = 'nosniff'
     return response
 
@@ -95,6 +102,7 @@ def private_api_response(response):
 JOBS = {}  # 稳定任务键 -> 进程及运行状态
 JOBS_LOCK = threading.RLock()
 JOBS_SEQ = 0
+SERVER_INSTANCE = uuid.uuid4().hex
 TASK_CACHE_LOCK = threading.RLock()
 TASK_CACHE = {}
 ACCOUNT_CACHE = {}
@@ -158,6 +166,13 @@ def _safety_identity(task, account=None):
                 list_id=task.get("list_id") or task.get("release_id"))
 
 
+def _inspect_safety(identity):
+    try:
+        return SAFETY.inspect(**identity)
+    except SafetyError as exc:
+        return exc
+
+
 def _with_recovery(task, account=None, active=False, context=None):
     row = dict(task)
     fields = dict(recovery_required=False, recovery_id=None, recovery_reason=None,
@@ -168,10 +183,7 @@ def _with_recovery(task, account=None, active=False, context=None):
             cache = context['safety'] if context is not None else {}
             key = tuple(identity.items())
             if key not in cache:
-                try:
-                    cache[key] = SAFETY.inspect(**identity)
-                except SafetyError as exc:
-                    cache[key] = exc
+                cache[key] = _inspect_safety(identity)
             state = cache[key]
             if isinstance(state, SafetyError):
                 raise state
@@ -239,14 +251,19 @@ def _stop_changed_auth_loops(previous, current):
     DISPATCH_EVENT.set()
 
 
-def _cached_task(config, source, task_id, release_id, course_id=None, list_id=None):
+def _cached_task(config, source, task_id, release_id, course_id=None, list_id=None, *, read_recovery=True):
     key = _job_key(source, task_id, release_id, course_id, list_id)
     scope = (_auth_scope(config), source, str(course_id or "CET4_v2") if source == "study" else "")
+    found = None
     with TASK_CACHE_LOCK:
         for row in TASK_CACHE.get(scope, []):
             if _job_key(row.get("source"), row.get("task_id"), row.get("release_id"), row.get("course_id"), row.get("list_id")) == key:
-                return _with_recovery(classify_task(row))
-    return None
+                found = dict(row)
+                break
+    if found is None:
+        return None
+    row = classify_task(found)
+    return _with_recovery(row) if read_recovery else row
 
 
 def _refresh_cached_record(config, source, record, course_id=None):
@@ -335,6 +352,37 @@ def _job_snapshots(context=None):
     return [_job_snapshot(job, context) for job in JOBS.values()]
 
 
+@contextmanager
+def _read_snapshot(config=None, *, selection=None, task_list=False, extra_rows=()):
+    """Read per-task files outside the registry lock. Publish only a matching generation."""
+    config = config if config is not None else get_runtime_config()
+    while True:
+        with JOBS_LOCK:
+            version = JOBS_SEQ
+            job = _find_job(*selection) if selection is not None else None
+            jobs = JOBS.values() if selection is None else ([job] if job else [])
+            rows, refresh = _cached_tasks_snapshot(config) if task_list else ([], {})
+            identities = {tuple(_safety_identity(row).items()) for row in (*jobs, *rows, *extra_rows)
+                          if row.get('account_key')}
+        safety = {key: _inspect_safety(dict(key)) for key in identities}
+        with JOBS_LOCK:
+            if JOBS_SEQ != version:
+                continue
+            if 'tasks_seq' in refresh:
+                with TASK_CACHE_LOCK:
+                    if refresh['tasks_seq'] != TASK_REFRESH['seq']:
+                        continue
+            context = _snapshot_context(config)
+            context['safety'] = safety
+            yield context, job, rows, refresh
+            return
+
+
+def _job_reply(**fields):
+    # Flask encodes the detached payload after the view releases JOBS_LOCK.
+    return dict(instance_id=SERVER_INSTANCE, seq=JOBS_SEQ, **fields)
+
+
 def _job_snapshot(job, context=None):
     """只返回公开状态；调用方持有 JOBS_LOCK。"""
     context = _snapshot_context() if context is None else context
@@ -355,6 +403,8 @@ def _job_snapshot(job, context=None):
         status = "waiting"
     elif job.get("stopped"):
         status = "stopped"
+    elif job.get("exit_code") == SafetyError.code:
+        status = "paused"
     elif job.get("exit_code") not in (None, 0):
         status = "failed"
     else:
@@ -524,15 +574,19 @@ def _cancel_pending(job, reason):
     _touch_jobs()
 
 
+class TaskUnavailable(ValueError):
+    """An individual task is ineligible or was already started."""
+
+
 def _queue_job(source, task_id, release_id, *, config, task_meta, loop=False,
                course_id=None, list_id=None, grade=None, expected_job=None):
     global DISPATCH_THREAD
+    checked = _with_recovery(classify_task(task_meta))
     with JOBS_LOCK:
         if SHUTTING_DOWN.is_set() or CAPTURE.is_active():
             raise ValueError("服务正在退出或获取鉴权，暂不能加入队列")
         if _launch_scope(config, source) != _launch_scope(get_runtime_config(), source):
             raise ValueError("配置已变化，请刷新任务列表")
-        checked = _with_recovery(classify_task(task_meta))
         server_type = quiz._strict_int(checked.get('task_type'))
         if server_type not in ({3} if source == 'study' else {1, 2}):
             raise ValueError('任务类型不支持')
@@ -540,14 +594,14 @@ def _queue_job(source, task_id, release_id, *, config, task_meta, loop=False,
         if test and (loop or _occupied_slots() >= _max_concurrency(config)):
             raise ValueError('测试只支持单次执行，名额已满时请稍后手动启动')
         if not checked.get("account_key") or not checked.get("can_start") or (loop and not checked.get("can_loop_start")):
-            raise ValueError(checked.get("recovery_reason") or checked.get("category_reason") or "任务资格尚未确认")
+            raise TaskUnavailable(checked.get("recovery_reason") or checked.get("category_reason") or "任务资格尚未确认")
         key = _job_key(source, task_id, release_id, course_id, list_id, checked["account_key"])
         old = JOBS.get(key)
         if expected_job is not None:
             if old is not expected_job or not old.get("done") or not old.get("loop") or old.get("stopped"):
                 raise ValueError("任务状态已变化，取消旧循环")
         elif _job_active(old):
-            raise ValueError("任务已在运行或排队")
+            raise TaskUnavailable("任务已在运行或排队")
         logs = old["logs"] if old else LogBuffer(maxlen=LOG_MAX)
         job = dict(proc=None, logs=logs, done=True, exit_code=None, phase='starting' if test else 'queued', source=source,
                    task_id=task_id, release_id=release_id, course_id=course_id, list_id=list_id,
@@ -574,7 +628,10 @@ def _dispatch_jobs():
     while not SHUTTING_DOWN.is_set():
         DISPATCH_EVENT.wait(1)
         DISPATCH_EVENT.clear()
-        config = get_runtime_config()
+        try:
+            config = get_runtime_config()
+        except OSError:
+            continue  # Keep reservations and retry only the local config read.
         launches = []
         with JOBS_LOCK:
             for key, job in list(JOB_QUEUE):
@@ -660,14 +717,13 @@ def _prepare_queued_job(key, job, *, config=None, snapshot=None):
                 or (job["source"] == "class" and str(fresh["task_id"]) != str(job["task_id"]))):
             raise ValueError("服务器任务类型或编号已变化，请刷新后重新选择")
         with JOBS_LOCK:
-            if (JOBS.get(key) is not job or job["cancel_event"].is_set() or SHUTTING_DOWN.is_set()
-                    or job["launch_scope"] != _launch_scope(get_runtime_config(), job["source"])):
+            if JOBS.get(key) is not job or job["cancel_event"].is_set() or SHUTTING_DOWN.is_set():
                 raise ValueError("任务已取消或配置已变化")
-            grade = (_int_or_default(fresh.get("grade"), _int_or_default(config.get("STUDY_GRADE"), 2))
-                     if job["source"] == "study" else job.get("grade"))
-            _spawn_job(job["source"], fresh["task_id"], job["release_id"], loop=job["loop"], config=get_runtime_config(),
-                       course_id=job.get("course_id"), list_id=job.get("list_id"), task_type=fresh["task_type"],
-                       grade=grade, task_name=fresh.get("task_name"), task_meta=fresh, expected_job=job)
+        grade = (_int_or_default(fresh.get("grade"), _int_or_default(config.get("STUDY_GRADE"), 2))
+                 if job["source"] == "study" else job.get("grade"))
+        _spawn_job(job["source"], fresh["task_id"], job["release_id"], loop=job["loop"], config=config,
+                   course_id=job.get("course_id"), list_id=job.get("list_id"), task_type=fresh["task_type"],
+                   grade=grade, task_name=fresh.get("task_name"), task_meta=fresh, expected_job=job)
     except Exception as exc:
         _preflight_failed(key, job, exc)
     finally:
@@ -827,17 +883,36 @@ def _reader_thread(job_id, proc, job=None):
     """绑定本轮对象，旧线程不能修改或重启后来替换的任务。"""
     with JOBS_LOCK:
         job = job or JOBS[job_id]
-    for line in iter(proc.stdout.readline, b""):
-        try:
+    try:
+        for line in iter(proc.stdout.readline, b""):
             text = line.decode("utf-8", errors="replace").rstrip()
-        except Exception:
-            text = repr(line)
+            with JOBS_LOCK:
+                if JOBS.get(job_id) is job:
+                    job["logs"].append(text)
+                    if text == quiz.NO_PENDING_WORDS_MESSAGE:
+                        job["no_pending_words"] = True
+    except (OSError, ValueError):
         with JOBS_LOCK:
             if JOBS.get(job_id) is job:
-                job["logs"].append(text)
-                if text == quiz.NO_PENDING_WORDS_MESSAGE:
-                    job["no_pending_words"] = True
-    proc.wait()
+                job["logs"].append("[task] 日志管道已中断，等待当前进程退出，后续需手动启动")
+                job["loop"] = False
+                _touch_jobs()
+    finally:
+        try:
+            proc.stdout.close()
+        except (OSError, ValueError):
+            pass
+    while True:
+        try:
+            proc.wait()
+            break
+        except OSError:
+            try:
+                if proc.poll() is not None:
+                    break
+            except OSError:
+                pass
+            time.sleep(.2)
     with JOBS_LOCK:
         if JOBS.get(job_id) is not job:
             return
@@ -848,7 +923,12 @@ def _reader_thread(job_id, proc, job=None):
         DISPATCH_EVENT.set()
         if proc.returncode != 0:
             job["loop"] = False
-            job["logs"].append("[loop] 本轮异常退出，已停止循环；结果不明时须在官方端核对后重新同步")
+            if job.get("stopped"):
+                job["logs"].append("[task] 本轮已停止")
+            elif proc.returncode == SafetyError.code:
+                job["logs"].append("[safety] 本轮已安全暂停，未自动重试；请按上方原因核对处理")
+            else:
+                job["logs"].append(f"[task] 本轮退出（退出码 {proc.returncode}），已停止自动续跑；请查看上方错误")
             _touch_jobs()
             return
         if proc.returncode == 0 and job.get("loop") and job.get("no_pending_words"):
@@ -869,11 +949,19 @@ def _reader_thread(job_id, proc, job=None):
                     job["loop"] = False
                     _touch_jobs()
             return
+        try:
+            config = get_runtime_config()
+            eligibility = _cached_task(config, job["source"], job["task_id"], job["release_id"], job.get("course_id"), job.get("list_id"))
+        except OSError:
+            with JOBS_LOCK:
+                if JOBS.get(job_id) is job:
+                    job["loop"] = False
+                    job["logs"].append("[loop] 无法读取本机配置，已停止循环")
+                    _touch_jobs()
+            return
         with JOBS_LOCK:
             if JOBS.get(job_id) is not job or job.get("stopped") or not job.get("loop"):
                 return
-            config = get_runtime_config()
-            eligibility = _cached_task(config, job["source"], job["task_id"], job["release_id"], job.get("course_id"), job.get("list_id"))
             if eligibility:
                 job["task_meta"] = task_metadata(eligibility)
             if score is None:
@@ -894,21 +982,18 @@ def _reader_thread(job_id, proc, job=None):
             job["logs"].append(f"[loop] 当前分数={score}, 5s 后重新启动...")
         if job["cancel_event"].wait(5):
             return
-        with JOBS_LOCK:
-            if JOBS.get(job_id) is not job or job.get("stopped") or not job.get("loop"):
-                return
+        try:
             config = get_runtime_config()
             eligibility = _cached_task(config, job["source"], job["task_id"], job["release_id"], job.get("course_id"), job.get("list_id"))
             if not eligibility or not eligibility["can_loop_start"]:
-                job["loop"] = False
-                job["logs"].append("[loop] 重启前任务资格已变化，停止循环: " + (eligibility["category_reason"] if eligibility else "请刷新任务列表"))
-                _touch_jobs()
-                return
-            try:
-                _queue_job(job["source"], eligibility["task_id"], job["release_id"], loop=True, config=config,
-                           course_id=job.get("course_id"), list_id=job.get("list_id"),
-                           grade=job.get("grade"), task_meta=eligibility, expected_job=job)
-            except Exception as exc:
+                raise ValueError(eligibility["category_reason"] if eligibility else "请刷新任务列表")
+            _queue_job(job["source"], eligibility["task_id"], job["release_id"], loop=True, config=config,
+                       course_id=job.get("course_id"), list_id=job.get("list_id"),
+                       grade=job.get("grade"), task_meta=eligibility, expected_job=job)
+        except Exception as exc:
+            with JOBS_LOCK:
+                if JOBS.get(job_id) is not job or job.get("stopped") or not job.get("loop"):
+                    return
                 job["loop"] = False
                 job["exit_code"] = 1
                 job["logs"].append(f"[loop] 无法重新启动，已停止循环: {exc}")
@@ -952,8 +1037,13 @@ def _query_score_with_client(c, config, source, task_id, release_id, course_id, 
 
 
 def _spawn_job(source, task_id, release_id, loop=False, config=None, course_id=None, list_id=None, task_type=None, grade=None, task_name=None, expected_job=None, task_meta=None):
+    checked = _with_recovery(classify_task(task_meta or {}))
     with JOBS_LOCK:
-        return _spawn_job_locked(source, task_id, release_id, loop, config, course_id, list_id, task_type, grade, task_name, expected_job, task_meta)
+        if expected_job is not None:
+            config = get_runtime_config()
+            if expected_job['launch_scope'] != _launch_scope(config, source) or expected_job['cancel_event'].is_set():
+                raise ValueError("任务已取消或配置已变化")
+        return _spawn_job_locked(source, task_id, release_id, loop, config, course_id, list_id, task_type, grade, task_name, expected_job, checked)
 
 
 def _spawn_job_locked(source, task_id, release_id, loop, config, course_id, list_id, task_type, grade, task_name, expected_job, task_meta):
@@ -978,7 +1068,7 @@ def _spawn_job_locked(source, task_id, release_id, loop, config, course_id, list
         raise ValueError("账号尚未由服务器确认，请刷新任务列表")
     if expected_job and account != expected_job.get("account_key"):
         raise ValueError("当前账号已改变，取消旧账号的循环")
-    checked = _with_recovery(classify_task(task_meta or {}), account)
+    checked = task_meta
     if checked["recovery_required"]:
         raise SafetyError(checked["recovery_reason"] or "提交状态需核对")
     server_type = quiz._strict_int(checked.get("task_type"))
@@ -1003,7 +1093,6 @@ def _spawn_job_locked(source, task_id, release_id, loop, config, course_id, list
     proc = subprocess.Popen(
         [sys.executable, "-u", "-m", "cidaren._runner", *args],
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-        bufsize=1,
         env=environment,
     )
     # 保留旧的 logs (循环模式下追加)
@@ -1057,7 +1146,10 @@ def ui_script():
 
 @app.route("/api/config")
 def api_config():
-    config = get_runtime_config()
+    try:
+        config = get_runtime_config()
+    except OSError:
+        return jsonify(ok=False, error="配置文件暂时无法读取，请检查文件占用和访问权限"), 503
     return jsonify({
         "ok": True,
         **public_config(config),
@@ -1069,9 +1161,11 @@ def api_config():
 @app.route("/api/config", methods=["POST"])
 def api_save_config():
     body = request.get_json(silent=True)
-    previous = get_runtime_config()
     try:
+        previous = get_runtime_config()
         saved = save_web_config(body)
+    except OSError:
+        return jsonify(ok=False, error="配置读写失败，请检查文件占用、空间和访问权限后重试"), 503
     except ValueError as exc:
         return jsonify({"ok": False, "error": str(exc)}), 400
     _stop_changed_auth_loops(previous, saved)
@@ -1122,13 +1216,10 @@ def api_tasks():
     if missing:
         return jsonify({"ok": False, "error": f"请先填写配置: {', '.join(missing)}"}), 400
     _request_task_refresh(config, force=request.args.get("refresh") == "1")
-    tasks, refresh = _cached_tasks_snapshot(config)
     if CAPTURE.is_active():
         return jsonify({"ok": False, "capturing": True, "error": "正在获取鉴权，任务列表已暂停刷新"}), 409
-    with JOBS_LOCK:
-        context = _snapshot_context(config)
-        return jsonify({"ok": True, "tasks": _merge_jobs(tasks, context), **refresh,
-                        "jobs": _job_snapshots(context), "seq": JOBS_SEQ})
+    with _read_snapshot(config, task_list=True) as (context, _, tasks, refresh):
+        return _job_reply(ok=True, tasks=_merge_jobs(tasks, context), jobs=_job_snapshots(context), **refresh)
 
 
 @app.route("/api/jobs")
@@ -1136,8 +1227,8 @@ def api_jobs():
     """本地状态查询，不访问词达人服务器。"""
     if CAPTURE.is_active():
         return jsonify({"ok": False, "capturing": True, "error": "正在获取鉴权，任务状态刷新已暂停"}), 409
-    with JOBS_LOCK:
-        return jsonify({"ok": True, "jobs": _job_snapshots(), "seq": JOBS_SEQ})
+    with _read_snapshot() as (context, _, _, _):
+        return _job_reply(ok=True, jobs=_job_snapshots(context))
 
 
 def _request_task(body, config=None):
@@ -1160,8 +1251,9 @@ def _request_task(body, config=None):
         raise ValueError("任务编号不完整")
     # -1 is only a syntactic placeholder here. Starting still requires cached
     # and fresh server metadata to confirm an eligible, unopened class test.
-    cfg = config or get_runtime_config()
-    course_id = str(body.get("course_id") or cfg.get("COURSE_ID") or "CET4_v2").strip() if source == "study" else None
+    course_id = None
+    if source == "study":
+        course_id = str(body.get("course_id") or (config or get_runtime_config()).get("COURSE_ID") or "CET4_v2").strip()
     list_id = body.get("list_id") or release_id
     return source, task_id, release_id, course_id, list_id
 
@@ -1181,7 +1273,7 @@ def api_start():
     missing = get_missing_auth_fields(config)
     if missing:
         return jsonify({"ok": False, "error": f"请先填写配置: {', '.join(missing)}"}), 400
-    cached = _cached_task(config, source, task_id, release_id, course_id, list_id)
+    cached = _cached_task(config, source, task_id, release_id, course_id, list_id, read_recovery=False)
     if not cached:
         return jsonify({"ok": False, "error": "当前任务信息尚未确认，请先刷新任务列表"}), 409
     if body.get("account_key") is not None and body["account_key"] != cached.get("account_key"):
@@ -1189,11 +1281,11 @@ def api_start():
     if source == "class" and str(cached.get("task_id")) != str(task_id):
         return jsonify({"ok": False, "error": "服务器任务编号已变化，请刷新后重新选择"}), 409
     try:
-        job = _queue_job(source, task_id, release_id, loop=loop, config=config, course_id=course_id,
-                         list_id=list_id, grade=grade, task_meta=cached)
-        with JOBS_LOCK:
-            job = _find_job(source, task_id, release_id, course_id, list_id, cached.get("account_key")) or job
-            return jsonify({"ok": True, "job": _job_snapshot(job), "seq": JOBS_SEQ})
+        _queue_job(source, task_id, release_id, loop=loop, config=config, course_id=course_id,
+                   list_id=list_id, grade=grade, task_meta=cached)
+        selection = (source, task_id, release_id, course_id, list_id, cached.get("account_key"))
+        with _read_snapshot(config, selection=selection) as (context, job, _, _):
+            return _job_reply(ok=True, job=_job_snapshot(job, context))
     except (ValueError, SafetyError) as exc:
         return jsonify({"ok": False, "error": str(exc)}), 409
 
@@ -1215,27 +1307,18 @@ def api_start_all():
             return jsonify({"ok": False, "error": "正在后台读取班级任务，请待列表更新后重试"}), 409
         queued = 0
         skipped = 0
-        with JOBS_LOCK:
-            if CAPTURE.is_active():
-                return jsonify({"ok": False, "error": "正在获取鉴权，暂不能启动任务"}), 409
-            if _auth_scope(config) != _auth_scope(get_runtime_config()):
-                return jsonify({"ok": False, "error": "鉴权已变化，请刷新账号和任务"}), 409
-            for r in tasks:
-                tid = r.get("task_id")
-                rid = r.get("release_id")
-                job = _find_job("class", tid, rid, account_key=r.get("account_key"))
-                if _job_active(job):
-                    skipped += 1
-                    continue
-                r = _with_recovery(classify_task(r))
-                if quiz._strict_int(r.get("task_type")) != 1 or r["category"] != "available" or not r["can_loop_start"]:
-                    skipped += 1
-                    continue
-                _queue_job("class", tid, rid, loop=True, config=config, task_meta=r)
+        for row in tasks:
+            if quiz._strict_int(row.get("task_type")) != 1:
+                skipped += 1
+                continue
+            try:
+                _queue_job("class", row['task_id'], row['release_id'], loop=True, config=config, task_meta=row)
                 queued += 1
-            return jsonify({"ok": True, "started": 0, "queued": queued, "accepted": queued, "skipped": skipped,
-                            "max_concurrent_tasks": _max_concurrency(config),
-                            "jobs": _job_snapshots(), "seq": JOBS_SEQ})
+            except TaskUnavailable:
+                skipped += 1
+        with _read_snapshot(config) as (context, _, _, _):
+            return _job_reply(ok=True, started=0, queued=queued, accepted=queued, skipped=skipped,
+                              max_concurrent_tasks=_max_concurrency(config), jobs=_job_snapshots(context))
     except ValueError as e:
         return jsonify({"ok": False, "error": str(e)}), 400
     except Exception as e:
@@ -1299,8 +1382,8 @@ def api_recovery_ack():
                 job["loop"] = False
                 job["logs"].append("[recovery] 已人工核对并只读重新同步；未重放请求，需手动启动")
             _touch_jobs()
-            return jsonify({"ok": True, "task": _with_recovery(refreshed),
-                            "jobs": _job_snapshots(), "seq": JOBS_SEQ})
+        with _read_snapshot(config, extra_rows=[refreshed]) as (context, _, _, _):
+            return _job_reply(ok=True, task=_with_recovery(refreshed, context=context), jobs=_job_snapshots(context))
     except (ValueError, SafetyError) as exc:
         return jsonify({"ok": False, "error": str(exc)}), 409
     except Exception as exc:
@@ -1314,8 +1397,10 @@ def api_stop():
         source, task_id, release_id, course_id, list_id = _request_task(body)
     except ValueError as exc:
         return jsonify({"ok": False, "error": str(exc)}), 400
+    selection = (source, task_id, release_id, course_id, list_id, body.get("account_key"))
+    error = None
     with JOBS_LOCK:
-        job = _find_job(source, task_id, release_id, course_id, list_id, body.get("account_key"))
+        job = _find_job(*selection)
         if not job:
             return jsonify({"ok": False, "error": "任务未运行"}), 404
         job["stopped"] = True
@@ -1330,9 +1415,21 @@ def api_stop():
             except ProcessLookupError:
                 pass  # 进程恰好退出，由 reader 收尾
             except Exception as exc:
-                return jsonify({"ok": False, "error": str(exc), "job": _job_snapshot(job), "seq": JOBS_SEQ}), 500
+                error = str(exc)
         DISPATCH_EVENT.set()
-        return jsonify({"ok": True, "job": _job_snapshot(job), "seq": JOBS_SEQ})
+    try:
+        config = get_runtime_config()
+    except OSError:
+        # The local signal has already been sent. Do not report a failed stop
+        # just because display metadata cannot currently be read.
+        if error is not None:
+            return jsonify(ok=False, error=error), 500
+        return jsonify(ok=True, message="已请求停止，配置暂时无法读取，稍后可刷新状态")
+    with _read_snapshot(config, selection=selection) as (context, current, _, _):
+        fields = dict(job=_job_snapshot(current, context) if current else None)
+        if error is not None:
+            return _job_reply(ok=False, error=error, **fields), 500
+        return _job_reply(ok=True, **fields)
 
 
 @app.route("/api/logs")
@@ -1342,40 +1439,43 @@ def api_logs_query():
     release_id = request.args.get("release_id")
     course_id = request.args.get("course_id")
     list_id = request.args.get("list_id")
-    with JOBS_LOCK:
-        job = _find_job(source, task_id, release_id, course_id, list_id, request.args.get("account_key"))
-        task = None if job else _cached_task(get_runtime_config(), source, task_id, release_id, course_id, list_id)
-        if task and request.args.get("account_key") not in (None, task.get("account_key")):
-            task = None
-        return _logs_response(job, task)
+    return _task_logs(source, task_id, release_id, course_id, list_id, request.args.get("account_key"))
 
 
 @app.route("/api/logs/<int:task_id>/<int:release_id>")
 def api_logs(task_id, release_id):
-    with JOBS_LOCK:
-        job = _find_job("class", task_id, release_id)
-        task = None if job else _cached_task(get_runtime_config(), "class", task_id, release_id)
-        return _logs_response(job, task)
+    return _task_logs("class", task_id, release_id)
 
 
-def _logs_response(job, task=None):
+def _task_logs(source, task_id, release_id, course_id=None, list_id=None, account=None):
+    config = get_runtime_config()
+    selection = (source, task_id, release_id, course_id, list_id, account)
+    task = None
+    if _find_job(*selection) is None:
+        task = _cached_task(config, *selection[:-1], read_recovery=False)
+        if task and account not in (None, task.get("account_key")):
+            task = None
+    with _read_snapshot(config, selection=selection, extra_rows=[task] if task else []) as (context, job, _, _):
+        return _logs_response(job, _with_recovery(task, context=context) if task and not job else None, context)
+
+
+def _logs_response(job, task=None, context=None):
     if not job:
         if task and task.get("recovery_required"):
             state = {**task, "running": False, "active": False, "waiting": False, "loop": False,
                      "done": True, "exit_code": 3, "status": "recovery_required", "has_logs": True}
-            return jsonify({"ok": True, "logs": ["⏸ " + (task.get("recovery_reason") or "提交状态需要核对"),
-                            "本次服务没有此前进程的完整日志；暂停来自本机持久记录，请在官方端核对后重新同步。"],
-                            "job": state, "seq": JOBS_SEQ, "done": True, "active": False, "waiting": False,
-                            "loop": False, "stopped": False, "exit_code": 3, "status": "recovery_required"})
-        return jsonify({"ok": False, "logs": [], "error": "本次服务中还没有该任务的日志"}), 404
-    state = _job_snapshot(job)
+            logs = ["⏸ " + (task.get("recovery_reason") or "提交状态需要核对"),
+                    "本次服务没有此前进程的完整日志；暂停来自本机持久记录，请在官方端核对后重新同步。"]
+            return _job_reply(ok=True, logs=logs, job=state, done=True, active=False, waiting=False,
+                              loop=False, stopped=False, exit_code=3, status="recovery_required")
+        return _job_reply(ok=False, logs=[], error="本次服务中还没有该任务的日志"), 404
+    state = _job_snapshot(job, context)
     if not isinstance(job["logs"], LogBuffer):
         job["logs"] = LogBuffer(job["logs"], maxlen=LOG_MAX)
     delta = job["logs"].since(request.args.get("cursor"))
-    return jsonify({"ok": True, **delta, "job": state, "seq": JOBS_SEQ,
-                    "done": state["done"], "exit_code": state["exit_code"],
-                    "active": state["active"], "waiting": state["waiting"],
-                    "loop": state["loop"], "stopped": state["stopped"], "status": state["status"]})
+    return _job_reply(ok=True, **delta, job=state, done=state["done"], exit_code=state["exit_code"],
+                      active=state["active"], waiting=state["waiting"], loop=state["loop"],
+                      stopped=state["stopped"], status=state["status"])
 
 
 # ==== HTML ====
@@ -1645,6 +1745,7 @@ _INDEX_HTML = '''<!doctype html>
 
 
 def main():
+    set_ca_defaults(os.environ)
     host = "127.0.0.1"
     port = 5001
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
@@ -1656,7 +1757,7 @@ def main():
     try:
         bank = prepare_default_store()
         with bank.runtime():
-            counts = bank.status()
+            counts = bank.counts()
             print(f"📚 词库: {bank.path}，历史原文 {counts['legacy']} 条，缓存 {counts['cache']} 条")
             print(f"🌐 http://localhost:{port}")
             print(f"📄 配置文件: {env_file_path()}")

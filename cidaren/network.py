@@ -29,6 +29,7 @@ class NetworkError(RuntimeError):
             "connection": "连接中断", "tls": "HTTPS 证书校验失败",
             "http": "服务器返回 HTTP 错误", "json": "响应不是有效 JSON",
             "shape": "响应结构无效", "deadline": "请求等待预算已用完",
+            "gateway": "网关在响应中返回错误",
             "request": "网络请求失败",
         }
         label = "模型" if service == "llm" else "词达人"
@@ -150,6 +151,17 @@ def _retry_after(value):
     return max(0, seconds) if seconds < float("inf") else 0
 
 
+def _chat_error(data):
+    if data.get("error") is not None:
+        return "gateway"
+    choices = data.get("choices")
+    if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+        message = choices[0].get("message")
+        if isinstance(message, dict) and isinstance(message.get("content"), str) and message["content"].strip():
+            return None
+    return "shape"
+
+
 def request_json(send, *, service, action, route="direct", attempts=1, read_timeout=20, deadline=None):
     """Only explicitly read-only operations may pass attempts > 1.
 
@@ -181,6 +193,10 @@ def request_json(send, *, service, action, route="direct", attempts=1, read_time
                 raise NetworkError("shape", service, action, status=status, attempts=attempt)
             if deadline is not None and time.monotonic() >= deadline:
                 raise NetworkError("deadline", service, action, attempts=attempt)
+            if service == "llm" and action == "chat/completions":
+                kind = _chat_error(data)
+                if kind:
+                    raise NetworkError(kind, service, action, status=status, attempts=attempt)
             _record_event(dict(service=service, action=action, route=route, attempt=attempt,
                                status=status, kind="ok", elapsed_ms=round((time.monotonic() - start) * 1000)))
             return data

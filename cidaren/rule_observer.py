@@ -61,7 +61,7 @@ def _answer_hash(topic, answer):
     return hashlib.sha256(raw).hexdigest()
 
 
-def record_observation(topic, task_kind, *, confirmed=None):
+def record_observation(topic, task_kind, *, confirmed=None, timeout=.1):
     """Best-effort diagnostics must never interrupt a learning submission."""
     if task_kind not in {'class', 'study'} or topic.get('topic_mode') != 11 or topic.get('test_protocol_version'):
         return False
@@ -72,7 +72,8 @@ def record_observation(topic, task_kind, *, confirmed=None):
         question = scope_key(topic)
         path = diagnostic_path()
         path.parent.mkdir(parents=True, exist_ok=True)
-        with closing(sqlite3.connect(path, timeout=.1)) as con:
+        # A scored observation runs between final verification and progress save.
+        with closing(sqlite3.connect(path, timeout=timeout)) as con:
             con.execute('PRAGMA foreign_keys=ON')
             con.executescript('''
                 CREATE TABLE IF NOT EXISTS observations (

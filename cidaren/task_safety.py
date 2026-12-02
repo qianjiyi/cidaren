@@ -12,7 +12,14 @@ import os
 from pathlib import Path
 import re
 import tempfile
+import threading
 import uuid
+from weakref import WeakValueDictionary
+
+if __package__:
+    from .local_files import retry_file_access
+else:
+    from local_files import retry_file_access
 
 
 SCHEMA_VERSION = 2
@@ -22,6 +29,8 @@ _MAX_ALIASES = 100_000
 _UNCHANGED = object()
 _TEST_END_CODES = {20004, 20006}
 _MAX_TEST_LIMIT_MS = 24 * 60 * 60 * 1000
+_record_locks = WeakValueDictionary()
+_record_locks_guard = threading.Lock()
 
 
 class SafetyError(RuntimeError):
@@ -78,7 +87,44 @@ def _stamp():
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
 
 
-def _response_diagnostic(response):
+@contextmanager
+def _state_file_access(path):
+    """Serialize short reads/replaces across Windows console/runner processes."""
+    if os.name != "nt":
+        yield
+        return
+    import msvcrt
+    # Byte 0 is the long-lived task lease. Byte 1 protects only state-file I/O;
+    # status readers must never acquire, release or wait for the task lease.
+    # Windows permits locking a byte beyond EOF, so no record needs rewriting.
+    with path.with_suffix(".lock").open("a+b") as handle:
+        handle.seek(1)
+        msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        try:
+            yield
+        finally:
+            handle.seek(1)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+
+
+def _record_lock(path):
+    with _record_locks_guard:
+        lock = _record_locks.get(path)
+        if lock is None:
+            lock = _record_locks[path] = threading.Lock()
+        return lock
+
+
+def _storage_diagnostic(stage, error):
+    details = [stage]
+    for name in ("errno", "winerror"):
+        value = getattr(error, name, None)
+        if type(value) is int:
+            details.append(f"{name}={value}")
+    return '，'.join(details)
+
+
+def _response_diagnostic(response, *, action=None):
     """Describe protocol shape without retaining values from private payloads."""
     def kind(value):
         return {dict: "object", list: "array", str: "string", int: "integer",
@@ -102,6 +148,18 @@ def _response_diagnostic(response):
     data = response.get("data")
     details.append(f"data={kind(data)}")
     if isinstance(data, dict):
+        if action == "VerifyAnswer" or any(field in data for field in ("answer_result", "over_status", "clean_status")):
+            for field in ("answer_result", "over_status", "clean_status"):
+                if field not in data:
+                    details.append(f"{field}=missing")
+                    continue
+                value = data[field]
+                shape = kind(value)
+                # Only bounded protocol flags are safe to publish. In
+                # particular, never copy an arbitrary string or exception.
+                if type(value) is int and -1 <= value <= 9 or type(value) is str and value in {"0", "1", "2", "3"}:
+                    shape += f":{value}"
+                details.append(f"{field}={shape}")
         for field in ("encrypted", "payload", "aad", "iv", "cipher_text", "cipherText", "version"):
             if field in data:
                 details.append(f"{field}={kind(data[field])}")
@@ -109,7 +167,12 @@ def _response_diagnostic(response):
         # Field names are fixed here; never copy arbitrary server keys or text.
         for field in ("topic_code", "topic_mode", "stem", "options", "w_len"):
             if field in topic:
-                details.append(f"{field}={kind(topic[field])}")
+                shape = kind(topic[field])
+                if field == "topic_code" and isinstance(topic[field], str) and not topic[field].strip():
+                    shape += ":empty"
+                details.append(f"{field}={shape}")
+            elif field == "topic_code" and action == "VerifyAnswer":
+                details.append("topic_code=missing")
         mode = topic.get("topic_mode")
         if type(mode) is int and 0 <= mode <= 999999:
             details.append(f"mode={mode}")
@@ -242,14 +305,22 @@ class SafetyStore:
                 "round_id": None, "aliases": [], "status": "clean", "recovery": None,
                 "updated_at": None, "test_terminal": None, "test_question": None}
 
-    def _load(self, path, key):
+    def _load(self, path, key, *, inspecting=False):
+        def read():
+            if inspecting and os.name == "nt":
+                # Polling a task that has never run must not create a lock file.
+                # Only FileNotFoundError denotes an empty record.
+                path.stat()
+            with _state_file_access(path):
+                with path.open("rb") as handle:
+                    return handle.read(_MAX_STATE_BYTES + 1)
         try:
-            with path.open("rb") as handle:
-                raw = handle.read(_MAX_STATE_BYTES + 1)
+            with _record_lock(path):
+                raw = retry_file_access(read)
         except FileNotFoundError:
             return self._empty(key)
-        except OSError:
-            raise SafetyError("无法读取运行安全记录，任务未启动") from None
+        except OSError as exc:
+            raise SafetyError(f"无法读取运行安全记录（{_storage_diagnostic('读取状态文件', exc)}），任务未启动") from None
         try:
             if len(raw) > _MAX_STATE_BYTES:
                 raise ValueError
@@ -304,6 +375,7 @@ class SafetyStore:
 
     def _save(self, path, state):
         temporary = None
+        stage = "创建目录"
         try:
             self.path.mkdir(parents=True, exist_ok=True)
             state["schema_version"] = SCHEMA_VERSION
@@ -311,21 +383,31 @@ class SafetyStore:
                              separators=(",", ":")).encode("utf-8")
             if len(raw) > _MAX_STATE_BYTES:
                 raise SafetyError("运行安全记录超出大小限制，任务已停止")
+            stage = "写入临时文件"
             with tempfile.NamedTemporaryFile(dir=self.path, prefix=".state-", suffix=".tmp", delete=False) as handle:
                 temporary = Path(handle.name)
                 handle.write(raw)
                 handle.flush()
                 os.fsync(handle.fileno())
-            os.replace(temporary, path)
+            stage = "替换状态文件"
+            # Windows readers (including console status polling) can briefly
+            # deny replacement. Retry only this local atomic rename, using the
+            # same fsynced file. Never retry or replay the remote operation.
+            def replace():
+                with _state_file_access(path):
+                    os.replace(temporary, path)
+            with _record_lock(path):
+                retry_file_access(replace)
             temporary = None
             if os.name != "nt":
+                stage = "同步目录"
                 descriptor = os.open(self.path, os.O_RDONLY)
                 try:
                     os.fsync(descriptor)
                 finally:
                     os.close(descriptor)
-        except OSError:
-            raise SafetyError("无法保存运行安全记录，任务已停止；未确认的请求不会重发") from None
+        except OSError as exc:
+            raise SafetyError(f"无法保存运行安全记录（{_storage_diagnostic(stage, exc)}），任务已停止；未确认的请求不会重发") from None
         finally:
             if temporary is not None:
                 try:
@@ -357,7 +439,7 @@ class SafetyStore:
     def inspect(self, account_key, source, release_id=None, course_id=None, list_id=None):
         key = self._key(account_key, source, release_id, course_id, list_id)
         path, _ = self._paths(key)
-        return self._public(self._load(path, key))
+        return self._public(self._load(path, key, inspecting=True))
 
     @contextmanager
     def scope(self, account_key, source, release_id=None, course_id=None, list_id=None):
@@ -628,7 +710,7 @@ class TaskContext:
             if type(attempts) is int and 0 <= attempts <= 3:
                 details += f"；尝试次数={attempts}"
         if response is not _UNCHANGED:
-            details += "；" + _response_diagnostic(response)
+            details += "；" + _response_diagnostic(response, action=action)
         recovery["reason"] = f"{action}结果待确认（{details}）；请在词达人核对后重新同步"[:500]
         self._commit()
         public = self.store._public(state)

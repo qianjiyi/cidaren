@@ -1,4 +1,7 @@
 import atexit
+from concurrent.futures import ThreadPoolExecutor
+import errno
+import io
 import json
 import os
 from pathlib import Path
@@ -10,7 +13,7 @@ import sys
 import unittest
 from unittest.mock import MagicMock, Mock, patch
 
-from cidaren import config, web
+from cidaren import config, local_files, network, web
 from cidaren.token_capture import CAPTURE_SERVER, CaptureManager, ProxySnapshot, WindowsProxySettings
 
 # Importing the console must not restore this machine's real proxy on test exit.
@@ -45,6 +48,176 @@ class ConsoleTests(unittest.TestCase):
     def post_config(self, changes):
         version = self.client.get('/api/config').json['config_version']
         return self.client.post('/api/config', json={'config_version': version, **changes}, headers=self.origin)
+
+    def test_reader_reports_safety_pause_separately_from_stop_and_crash(self):
+        for code, stopped, expected in [(3, False, '[safety]'), (1, False, '退出码 1'),
+                                        (-15, True, '[task] 本轮已停止')]:
+            with self.subTest(code=code, stopped=stopped):
+                job = {'logs': [], 'loop': True, 'stopped': stopped}
+                web.JOBS['fixture-reader'] = job
+                process = Mock(stdout=io.BytesIO('fixture reason\n'.encode('utf-8')), returncode=code)
+                with patch.object(web, '_query_score') as query, patch.object(web, '_spawn_job') as spawn:
+                    web._reader_thread('fixture-reader', process, job)
+                self.assertTrue(job['done'])
+                self.assertFalse(job['loop'])
+                self.assertEqual(job['exit_code'], code)
+                self.assertIn(expected, job['logs'][-1])
+                self.assertNotIn('异常退出', job['logs'][-1])
+                self.assertEqual(job['logs'][0], 'fixture reason')
+                query.assert_not_called()
+                spawn.assert_not_called()
+
+    def test_broken_log_pipe_keeps_slot_until_actual_exit(self):
+        waiting, exited = threading.Event(), threading.Event()
+        proc = Mock(returncode=None)
+        proc.stdout.readline.side_effect = OSError('pipe closed')
+        def wait():
+            waiting.set()
+            self.assertTrue(exited.wait(3))
+            proc.returncode = 3
+            return 3
+        proc.wait.side_effect = wait
+        job = {**self.task(), 'proc': proc, 'logs': [], 'loop': True, 'done': False, 'phase': 'running'}
+        key = web._job_key('class', 11, 22, account_key='account')
+        web.JOBS[key] = job
+        with ThreadPoolExecutor() as pool:
+            reader = pool.submit(web._reader_thread, key, proc, job)
+            try:
+                self.assertTrue(waiting.wait(2))
+                proc.stdout.close.assert_called_once()
+                self.assertEqual(web._occupied_slots(), 1)
+                self.assertEqual(self.client.get('/api/jobs').json['jobs'][0]['status'], 'running')
+                self.assertFalse(job['loop'])
+            finally:
+                exited.set()
+            reader.result(2)
+        self.assertEqual(web._occupied_slots(), 0)
+        self.assertEqual(self.client.get('/api/jobs').json['jobs'][0]['status'], 'paused')
+        with patch.object(web.SAFETY, 'inspect', return_value={'paused': True, 'reason': '请核对'}):
+            self.assertEqual(self.client.get('/api/jobs').json['jobs'][0]['status'], 'recovery_required')
+
+    def test_slow_snapshot_allows_stop_and_rechecks_replaced_job(self):
+        for endpoint in ('/api/jobs', '/api/tasks'):
+            with self.subTest(endpoint=endpoint):
+                web.JOBS.clear()
+                web.JOB_QUEUE.clear()
+                _, tasks, batch = self.learning_batch(2)
+                key, first = batch[0]
+                other = batch[1][1]
+                blocked, resume = threading.Event(), threading.Event()
+                def inspect(**identity):
+                    self.assertFalse(web.JOBS_LOCK._is_owned())
+                    if identity['release_id'] == first['release_id'] and not blocked.is_set():
+                        blocked.set()
+                        self.assertTrue(resume.wait(4))
+                        return {'paused': True, 'recovery_id': 'obsolete'}
+                    return {'paused': False}
+                with patch.object(web.SAFETY, 'inspect', side_effect=inspect), patch.object(web, '_request_task_refresh'), patch.object(web, '_cached_tasks_snapshot', return_value=(tasks, {})), ThreadPoolExecutor() as pool:
+                    listing = pool.submit(web.app.test_client().get, endpoint)
+                    try:
+                        self.assertTrue(blocked.wait(2))
+                        stopping = pool.submit(web.app.test_client().post, '/api/stop', headers=self.origin, json={
+                            'source':'class', 'task_id':other['task_id'], 'release_id':other['release_id'], 'account_key':'account'})
+                        response = stopping.result(1.5)
+                        self.assertEqual(response.status_code, 200)
+                        self.assertTrue(other['stopped'])
+                        with web.JOBS_LOCK:
+                            replacement = {**first, 'round': 9}
+                            web.JOBS[key] = replacement
+                            web._touch_jobs()
+                    finally:
+                        resume.set()
+                    result = listing.result(2).json
+                self.assertEqual(result['instance_id'], response.json['instance_id'])
+                row = next(row for row in result['jobs'] if row['release_id'] == first['release_id'])
+                self.assertEqual(row['round'], 9)
+                self.assertFalse(row['recovery_required'])
+                self.assertIsNone(row['recovery_id'])
+
+    def test_old_instance_post_is_rejected_before_dispatch(self):
+        instance = self.client.get('/api/jobs').json['instance_id']
+        with patch.object(web, '_queue_job') as queue:
+            response = self.client.post('/api/start', json={}, headers={**self.origin, 'X-Cidaren-Instance':'retired'})
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(response.headers['X-Cidaren-Instance'], instance)
+        queue.assert_not_called()
+
+    def test_stop_still_signals_the_process_if_config_cannot_be_read(self):
+        proc = Mock()
+        job = {**self.task(), 'proc':proc, 'logs':[], 'phase':'running', 'done':False,
+               'cancel_event':threading.Event()}
+        web.JOBS[web._job_key('class', 11, 22, account_key='account')] = job
+        with patch.object(web, 'get_runtime_config', side_effect=OSError('config busy')):
+            response = self.client.post('/api/stop', json={'task_id':11, 'release_id':22, 'account_key':'account'},
+                                        headers=self.origin)
+        self.assertTrue(response.json['ok'])
+        self.assertTrue(job['stopped'])
+        proc.send_signal.assert_called_once()
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows file sharing')
+    def test_config_replace_retries_same_file_and_persistent_error_preserves_values(self):
+        self.assertEqual(self.post_config({'LLM_MODEL':'initial'}).status_code, 200)
+        original_replace = os.replace
+        sources = []
+        def replace(src, dest):
+            sources.append(src)
+            if len(sources) <= 2:
+                raise PermissionError(errno.EACCES, 'fixture sharing conflict')
+            return original_replace(src, dest)
+        with patch.object(config.os, 'replace', side_effect=replace), patch.object(local_files.time, 'sleep'):
+            self.assertEqual(self.post_config({'LLM_MODEL':'next'}).status_code, 200)
+        self.assertEqual(len(sources), 3)
+        self.assertEqual(len(set(sources)), 1)
+        saved = config.ENV_FILE.read_bytes()
+        for failure, attempts in [(PermissionError(errno.EACCES, 'held'), 6), (OSError(errno.ENOSPC, 'full'), 1)]:
+            with patch.object(config.os, 'replace', side_effect=failure) as move, patch.object(local_files.time, 'sleep'):
+                response = self.post_config({'LLM_MODEL': 'unsaved'})
+            self.assertEqual(response.status_code, 503)
+            self.assertEqual(move.call_count, attempts)
+            self.assertEqual(config.ENV_FILE.read_bytes(), saved)
+            self.assertEqual(os.environ['LLM_MODEL'], 'next')
+            self.assertFalse(list(config.ENV_FILE.parent.glob('*.tmp')))
+        with patch.object(config, 'load_env_file', side_effect=OSError('read denied')):
+            self.assertEqual(self.client.get('/api/config').status_code, 503)
+
+    def test_child_uses_launch_config_and_keeps_custom_ca(self):
+        cfg = config.get_runtime_config()
+        for supplied in ({'SSL_CERT_FILE':'custom.pem'}, {'REQUESTS_CA_BUNDLE':'requests.pem'},
+                         {'SSL_CERT_FILE':'ssl.pem', 'REQUESTS_CA_BUNDLE':'requests.pem'}, {}):
+            with patch.dict(os.environ, supplied, clear=True):
+                child = config.build_subprocess_env(cfg)
+                config.set_ca_defaults(os.environ)
+                for name in ('SSL_CERT_FILE', 'REQUESTS_CA_BUNDLE'):
+                    self.assertEqual(os.environ[name], child[name])
+                    if name in supplied:
+                        self.assertEqual(child[name], supplied[name])
+                with patch.dict(os.environ, {**child, 'CIDAREN_WEB_TASK':'1'}, clear=True), patch.object(config, 'load_env_file', side_effect=AssertionError('unexpected disk read')):
+                    self.assertEqual(config.get_runtime_config(), cfg)
+                    with network.create_session(cfg, 'llm') as session:
+                        self.assertEqual(session.verify, supplied.get('REQUESTS_CA_BUNDLE') or supplied.get('SSL_CERT_FILE') or config.certifi.where())
+
+    def test_gateway_endpoint_and_http_200_failures_are_classified_without_retry(self):
+        url = 'https://model.invalid/v1/chat/completions'
+        for base in ('https://model.invalid/', 'https://model.invalid/v1/', url, url + '/'):
+            self.assertEqual(web.quiz._chat_completions_url(base), url)
+        for payload, kind in [({'error':{'message':'private-content'}}, 'gateway'),
+                              ({'choices':[]}, 'shape'), ({'choices':[{'message':{'content':[]}}]}, 'shape'),
+                              ({'choices':[{'message':{'content':'answer'}}]}, 'ok')]:
+            response = Mock(status_code=200)
+            response.json.return_value = payload
+            send = Mock(return_value=response)
+            with patch.object(network, '_record_event') as event:
+                if kind == 'ok':
+                    self.assertEqual(network.request_json(send, service='llm', action='chat/completions', attempts=2), payload)
+                else:
+                    with self.assertRaises(network.NetworkError) as caught:
+                        network.request_json(send, service='llm', action='chat/completions', attempts=2)
+                    self.assertEqual(caught.exception.kind, kind)
+                    self.assertNotIn('private-content', str(caught.exception))
+                self.assertEqual(event.call_args.args[0]['kind'], kind)
+                self.assertNotIn('private-content', str(event.call_args))
+            send.assert_called_once()
+            response.close.assert_called_once()
 
     def test_host_and_cross_site_requests_rejected_without_writes(self):
         with patch.object(web, 'save_web_config') as save:
@@ -333,6 +506,37 @@ class CaptureTests(unittest.TestCase):
         self.capture = CaptureManager(Path(self.temp.name), self.saved, Mock(return_value=(True, 'fake')), lambda: False,
             proxy=self.proxy, lease_path=Path(self.temp.name) / 'proxy-owner.lock')
         atexit.unregister(self.capture.shutdown)
+
+    def test_timeout_stays_active_until_proxy_cleanup_and_reports_write_failure(self):
+        self.capture.timeout_seconds = 0
+        restoring, resume = threading.Event(), threading.Event()
+        def history(outcome, message):
+            self.assertEqual(outcome, 'restored')
+            restoring.set()
+            self.assertTrue(resume.wait(3))
+            raise OSError(errno.ENOSPC, 'fixture volume full')
+        process = Mock()
+        process.poll.return_value = 0
+        with patch('cidaren.token_capture.sys.platform', 'win32'), patch.object(self.capture, '_port_available', return_value=True), patch.object(self.capture, '_start_proxy_process', return_value=process), patch.object(self.capture, '_wait_until_ready'), patch.object(self.capture, '_ensure_certificate_trusted'), patch.object(self.capture, '_write_recovery_history', side_effect=history), ThreadPoolExecutor() as pool:
+            worker = pool.submit(self.capture._run)
+            try:
+                self.assertTrue(restoring.wait(2))
+                state = self.capture.status()
+                self.assertEqual((state['state'], state['active'], state['can_cancel']), ('restoring', True, False))
+                self.assertFalse(self.capture.start()[0])
+                self.assertFalse(self.capture.cancel()[0])
+            finally:
+                resume.set()
+            worker.result(2)
+        state = self.capture.status()
+        self.assertFalse(state['active'])
+        self.assertEqual(state['state'], 'failed')
+        self.assertIn('恢复', state['message'])
+        self.assertIn(str(errno.ENOSPC), state['message'])
+        self.assertTrue(self.capture.recovery_path.exists())
+        self.assertTrue(self.capture.recover_stale_proxy())
+        self.assertFalse(self.capture.recovery_path.exists())
+        self.saved.assert_not_called()
 
     def test_failed_restore_preserves_original_record_until_retry_succeeds(self):
         self.capture.data_dir.mkdir()

@@ -1,14 +1,16 @@
 import json
+import io
 import sqlite3
 from pathlib import Path
 import subprocess
 import tempfile
 import threading
+import time
 import unittest
-from contextlib import contextmanager
+from contextlib import closing, contextmanager, redirect_stdout
 from unittest.mock import patch
 
-from cidaren.bank_store import BankError, BankStore, encode_answer, exact_key, prepare_default_store
+from cidaren.bank_store import BankError, BankStore, encode_answer, exact_key, prepare_default_store, verification_learning
 from cidaren.git_backups import GitBackups
 from cidaren.test_protocol import normalize_topic
 from cidaren import a, test_runner
@@ -27,6 +29,74 @@ class LearningTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.bank = BankStore(Path(self.temp.name) / 'bank.sqlite3')
         self.bank._import_legacy(b'{}')
+
+    def test_confirmed_end_saves_once_while_another_writer_holds_the_wordbank(self):
+        for source in ('class', 'study', 'test'):
+            for correct in (0, 1):
+                with self.subTest(source=source, correct=correct), closing(sqlite3.connect(self.bank.path)) as writer:
+                    topic = question(stem=f'{source}-{correct}')
+                    client = unittest.mock.Mock(spec=a.Client)
+                    client._active_topic, client._current_code = topic, 'demo'
+                    client._task_context = unittest.mock.Mock()
+                    client._task_context.test_clock.return_value = {'elapsed_ms': 0}
+                    client._task_metadata = {'source': source}
+                    client.task_type = {'class': 1, 'study': 3, 'test': 2}[source]
+                    start = {'code': 1, 'data': topic}
+                    client.start_answer.return_value = client.study_start_answer.return_value = client.test_start_answer.return_value = start
+                    verify = client.study_verify if source == 'study' else client.verify
+                    save = client.study_submit if source == 'study' else client.submit
+                    def confirm(*args):
+                        writer.execute('BEGIN IMMEDIATE')
+                        return {'code': 1, 'data': {'topic_code': 'next', 'answer_result': correct, 'over_status': 1}}
+                    verify.side_effect = confirm
+                    save.return_value = {'code': 20004 if source == 'test' else 20001}
+                    started = time.monotonic()
+                    with redirect_stdout(io.StringIO()) as output, patch.object(a, '_select_answer', return_value=('A', 'rule')), patch.object(test_runner, '_select', return_value=('A', 'rule')):
+                        if source == 'test':
+                            test_runner._run(client, 11, 22, self.bank, a)
+                        else:
+                            a._run_quiz(client, 11, 22, source, 'course', 'list', client.task_type, 2, self.bank)
+                    self.assertLess(time.monotonic() - started, 1.5)
+                    self.assertEqual(output.getvalue().count('[词库漏记]'), 1)
+                    verify.assert_called_once()
+                    save.assert_called_once()
+                    self.assertTrue(writer.in_transaction)
+                    writer.rollback()
+                    self.assertIsNone(self.bank.lookup(topic).answer)
+                    self.assertFalse(self.bank.is_rejected(topic, 'A'))
+
+    def test_short_write_lock_can_clear_within_the_learning_budget(self):
+        topic = question()
+        with closing(sqlite3.connect(self.bank.path, check_same_thread=False)) as writer:
+            writer.execute('BEGIN IMMEDIATE')
+            release = threading.Timer(.04, writer.rollback)
+            release.start()
+            try:
+                with verification_learning(True):
+                    self.bank.record(topic, 'A', 'rule', 'confirmed')
+            finally:
+                release.join()
+        self.assertEqual(self.bank.lookup(topic).answer, 'A')
+
+    def test_busy_commit_rolls_back_and_other_database_errors_still_surface(self):
+        with closing(sqlite3.connect(self.bank.path)) as reader:
+            reader.execute('BEGIN')
+            reader.execute('SELECT * FROM metadata').fetchall()
+            with redirect_stdout(io.StringIO()) as output, verification_learning(True):
+                self.bank.record(question(), 'A', 'rule', 'confirmed')
+            self.assertIn('[词库漏记]', output.getvalue())
+        self.assertEqual(self.bank.counts()['formal'], 0)
+        with self.assertRaises(BankError), verification_learning(True), self.bank.transaction() as con:
+            con.execute('SELECT * FROM nonexistent_table')
+        with self.bank.connection() as normal:
+            self.assertEqual(normal.execute('PRAGMA busy_timeout').fetchone()[0], 10000)
+
+    def test_full_startup_checks_indexes_and_database_once(self):
+        with patch('cidaren.bank_store.BankStore', return_value=self.bank), patch.object(self.bank, 'ensure_indexes', wraps=self.bank.ensure_indexes) as indexes, patch.object(self.bank, 'validate', wraps=self.bank.validate) as validate, patch.object(self.bank, 'status') as status:
+            self.assertIs(prepare_default_store(), self.bank)
+            indexes.assert_called_once()
+            validate.assert_called_once()
+            status.assert_not_called()
 
     def test_pending_never_promotes_but_current_confirmation_does(self):
         topic = question()

@@ -7,12 +7,12 @@ import threading
 import time
 
 try:
-    from .bank_store import BankError, default_store, encode_answer, tag_for_option
+    from .bank_store import BankError, default_store, encode_answer, tag_for_option, verification_learning
     from .task_safety import SafetyError
     from .test_protocol import TEST_LIMITS, has_media, normalize_topic, save_time_ms
     from .network import close_thread_sessions
 except ImportError:  # direct script entry point
-    from bank_store import BankError, default_store, encode_answer, tag_for_option
+    from bank_store import BankError, default_store, encode_answer, tag_for_option, verification_learning
     from task_safety import SafetyError
     from test_protocol import TEST_LIMITS, has_media, normalize_topic, save_time_ms
     from network import close_thread_sessions
@@ -224,22 +224,23 @@ def _verify(client, bank, topic, answer, source, deadline, quiz, *, clock=None):
         response = client.verify(client._current_code, chosen)
         data = quiz._strict_verification(quiz._verification_data(response))
         correct = data["answer_result"] == 1
-        if correct:
-            if not any(str(chosen) == str(item) for item in verified):
-                verified.append(chosen)
-        elif _valid(topic, bundle):
-            bank.reject(topic, bundle, detail={"test": True, "failed_tag": chosen} if multiple else {"test": True})
+        finished = data["over_status"] == 1
+        if correct and not any(str(chosen) == str(item) for item in verified):
+            verified.append(chosen)
         selected.append(chosen)
-        if data["over_status"] == 1:
-            if multiple:
+        with verification_learning(finished):
+            if not correct and _valid(topic, bundle):
+                bank.reject(topic, bundle, detail={"test": True, "failed_tag": chosen} if multiple else {"test": True})
+            if finished and multiple:
                 if (correct and len(verified) == topic["answer_num"]
                         and data.get("clean_status") not in {0, 1}):
                     bank.record(topic, verified, source, "confirmed", complete=True,
                                 detail={"fully_verified": True, "test": True})
                 else:
                     print("    [词库暂不学习] 多选结束响应尚不能确认完整答案集合")
-            elif correct:
+            elif finished and correct:
                 bank.record(topic, chosen, source, "confirmed", detail={"test": True})
+        if finished:
             return elapsed, correct
         corrections = _corrections(topic, data)
         if multiple:

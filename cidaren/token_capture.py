@@ -26,7 +26,7 @@ if sys.platform == "win32":  # pragma: no branch - the first release is Windows-
     import winreg
 
 
-ACTIVE_STATES = {"starting", "waiting", "validating", "cancelling"}
+ACTIVE_STATES = {"starting", "waiting", "validating", "cancelling", "restoring"}
 CAPTURE_SERVER = "127.0.0.1:8888"
 
 
@@ -175,6 +175,7 @@ class CaptureManager:
         self._cancel = threading.Event()
         self._thread: threading.Thread | None = None
         self._process: subprocess.Popen | None = None
+        self._recovery_message = "请检查系统代理恢复记录"
         self._status = {
             "state": "idle",
             "message": "尚未开始获取",
@@ -190,7 +191,7 @@ class CaptureManager:
             return {
                 **self._status,
                 "active": state in ACTIVE_STATES,
-                "can_cancel": state in ACTIVE_STATES,
+                "can_cancel": state in {"starting", "waiting", "validating"},
             }
 
     def is_active(self) -> bool:
@@ -221,6 +222,8 @@ class CaptureManager:
 
     def cancel(self) -> tuple[bool, str]:
         with self._lock:
+            if self._status["state"] == "restoring":
+                return False, "正在恢复系统代理，请稍候"
             if self._status["state"] not in ACTIVE_STATES:
                 return False, "当前没有正在进行的鉴权获取"
             self._set_status("cancelling", "正在取消并恢复代理设置…")
@@ -288,7 +291,12 @@ class CaptureManager:
     def recover_stale_proxy(self) -> bool:
         try:
             with self._proxy_lease():
-                return self._recover_stale_proxy()
+                try:
+                    self._restore_for_session()
+                except RuntimeError as exc:
+                    self._set_status('failed', str(exc))
+                    return False
+                return True
         except ProxyInUseError:
             return False
 
@@ -299,10 +307,12 @@ class CaptureManager:
             _atomic_write_json(self.recovery_path, record)
 
     def _recover_stale_proxy(self) -> bool:
-        if not self.recovery_path.exists():
-            return True
         try:
-            record = json.loads(self.recovery_path.read_text(encoding="utf-8"))
+            try:
+                raw = self.recovery_path.read_text(encoding="utf-8")
+            except FileNotFoundError:
+                return True
+            record = json.loads(raw)
             original = ProxySnapshot(**record["original"])
             states = tuple(ProxySnapshot(**state) for state in record.get('owned_states', []))
             restored, message = self.proxy.restore_if_owned(original, owned_states=states,
@@ -310,6 +320,7 @@ class CaptureManager:
             outcome = "restored" if restored else "skipped_external_change"
         except Exception as exc:
             outcome, message = "failed", f"恢复代理失败: {exc}"
+        self._recovery_message = message
         self._write_recovery_history(outcome, message)
         if outcome != 'restored':
             return False
@@ -318,6 +329,16 @@ class CaptureManager:
         except FileNotFoundError:
             pass
         return True
+
+    def _restore_for_session(self):
+        try:
+            if self._recover_stale_proxy():
+                return
+            reason = self._recovery_message
+        except OSError as exc:
+            code = getattr(exc, 'winerror', None) or exc.errno
+            reason = f"系统或恢复文件读写失败（{code or type(exc).__name__}）"
+        raise RuntimeError(f"系统代理恢复未完成：{reason}。请检查系统代理和本地恢复记录")
 
     def _write_recovery_history(self, outcome: str, message: str) -> None:
         _atomic_write_json(
@@ -441,11 +462,12 @@ class CaptureManager:
     def _run(self) -> None:
         try:
             with self._proxy_lease():
-                self._run_capture()
+                outcome = self._run_capture()
         except Exception as exc:
-            self._set_status('failed', str(exc))
+            outcome = 'failed', str(exc)
+        self._set_status(*outcome)
 
-    def _run_capture(self) -> None:
+    def _run_capture(self) -> tuple[str, str]:
         process = None
         original = None
         proxy_enabled = False
@@ -453,8 +475,7 @@ class CaptureManager:
         try:
             if sys.platform != "win32":
                 raise RuntimeError("Token 获取功能首版仅支持 Windows")
-            if not self._recover_stale_proxy():
-                raise RuntimeError('上次代理恢复失败，请修复后重试；原代理恢复记录已保留')
+            self._restore_for_session()
             if not self._port_available():
                 raise RuntimeError(f"端口 {self.proxy_port} 已被占用，无法启动抓取服务")
             self.data_dir.mkdir(parents=True, exist_ok=True)
@@ -493,14 +514,12 @@ class CaptureManager:
                         break
                     raise RuntimeError(f"抓取服务意外退出，退出码 {process.returncode}")
             if not credentials:
-                self._set_status("timed_out", "获取超时，未读取到完整鉴权字段")
-                return
+                return "timed_out", "获取超时，未读取到完整鉴权字段"
 
             self._terminate_process(process)
-            if proxy_enabled and original:
-                if not self._recover_stale_proxy():
-                    raise RuntimeError('恢复代理失败，原设置已保留，请重试恢复')
-                proxy_enabled = False
+            self._set_status("restoring", "正在恢复系统代理…")
+            proxy_enabled = False  # Retain the recovery record if this attempt fails.
+            self._restore_for_session()
 
             self._set_status("validating", "已获取完整字段，正在验证账号…")
             valid, validation_message = self.validate_credentials(credentials)
@@ -508,25 +527,21 @@ class CaptureManager:
                 if self._cancel.is_set():
                     raise InterruptedError
                 if not valid:
-                    self._set_status("failed", f"鉴权验证失败：{validation_message}；原配置未改动")
-                    return
+                    return "failed", f"鉴权验证失败：{validation_message}；原配置未改动"
                 self.save_credentials(credentials)
-                self._set_status("succeeded", f"鉴权已保存并验证成功：{validation_message}")
+                self._set_status("restoring", "正在清理本次获取使用的临时文件…")
+                return "succeeded", f"鉴权已保存并验证成功：{validation_message}"
         except InterruptedError:
-            self._set_status("cancelled", "已取消获取并恢复代理设置")
-        except Exception as exc:
-            self._set_status("failed", str(exc))
+            return "cancelled", "已取消获取并完成清理"
         finally:
-            self._terminate_process(process)
-            if proxy_enabled and original:
-                try:
-                    if not self._recover_stale_proxy():
-                        self._set_status('failed', '恢复代理失败，原代理恢复记录已保留，请重试恢复')
-                except OSError:
-                    pass
+            self._set_status("restoring", "正在清理临时文件并核对系统代理…")
             try:
-                self.result_path.unlink()
-            except FileNotFoundError:
-                pass
-            with self._lock:
-                self._process = None
+                try:
+                    self._terminate_process(process)
+                finally:
+                    self.result_path.unlink(missing_ok=True)
+            finally:
+                with self._lock:
+                    self._process = None
+                if proxy_enabled:
+                    self._restore_for_session()

@@ -9,14 +9,6 @@ if hasattr(sys.stderr, "reconfigure"):
 os.environ.setdefault("PYTHONUTF8", "1")
 os.environ.setdefault("PYTHONIOENCODING", "utf-8")
 
-try:
-    import certifi
-
-    os.environ.setdefault("SSL_CERT_FILE", certifi.where())
-    os.environ.setdefault("REQUESTS_CA_BUNDLE", certifi.where())
-except Exception:
-    pass
-
 from .web import main
 
 
